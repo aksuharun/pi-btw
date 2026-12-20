@@ -30,12 +30,12 @@ function terminalText(text: string): string {
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_INTERVAL_MS = 80;
-const OVERLAY_MAX_HEIGHT_PERCENT = 82;
+const OVERLAY_MAX_HEIGHT_PERCENT = 65;
 const OVERLAY_MARGIN = 1;
 const FAKE_CURSOR_MARKER = renderFakeCursor("X").split("X")[0] ?? "";
 
 export const BTW_OVERLAY_OPTIONS: OverlayOptions = {
-	width: "84%",
+	width: 70,
 	minWidth: 50,
 	maxHeight: `${OVERLAY_MAX_HEIGHT_PERCENT}%`,
 	anchor: "center",
@@ -781,9 +781,11 @@ export class BtwOverlay implements Component, Focusable {
 		for (const editorLine of editorBodyLines) {
 			lines.push(`${border("│")}${padRightVisible({ text: editorLine, targetWidth: innerWidth })}${border("│")}`);
 		}
-		lines.push(
-			`${border("├")}${padRightVisible({ text: editorBottomBorder, targetWidth: innerWidth })}${border("┤")}`,
-		);
+		if (maxHeight >= 6) {
+			lines.push(
+				`${border("├")}${padRightVisible({ text: editorBottomBorder, targetWidth: innerWidth })}${border("┤")}`,
+			);
+		}
 		if (showFooter) {
 			lines.push(frameContentRow(this.renderFooterText(contentWidth)));
 		}

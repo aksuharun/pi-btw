@@ -812,7 +812,7 @@ test("BtwOverlay handles Ctrl+C states, scroll lock during streaming, and tiny t
 		capturedAt: Date.now(),
 	};
 	const conv = new SideConversation({ snapshot, client });
-	const { tui } = createMockTui({ columns: 60, rows: 14 });
+	const { tui } = createMockTui({ columns: 60, rows: 18 });
 	let closed = 0;
 
 	const overlay = new BtwOverlay({
