@@ -25,23 +25,27 @@ import {
 	SessionManager,
 	type ExtensionUIContext,
 	type KeybindingsManager,
+	type TerminalInputHandler,
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
 	CURSOR_MARKER,
 	KeybindingsManager as TuiKeybindingsManager,
 	TUI_KEYBINDINGS,
+	renderFakeCursor,
 	stripTerminalSequences,
 	visibleWidth,
 	type Component,
+	type OverlayHandle,
 	type OverlayOptions,
 	type TUI,
 } from "@earendil-works/pi-tui";
-import { positions, parsePosition, parseSize } from "../src/layout.ts";
+import { positions, parsePosition, parseSize, presets } from "../src/layout.ts";
 import { getBtwCompletions, parseBtwCommand } from "../src/command.ts";
 import { buildSideRequestContext, snapshotMainContext, type MainContextSnapshot } from "../src/context.ts";
 import { SideConversation, type SideModelClient } from "../src/conversation.ts";
 import { BtwOverlay, resolveMaxOverlayHeight } from "../src/overlay.ts";
+import { getFocusShortcut, matchFocusShortcut } from "../src/shortcuts.ts";
 
 const tempDir = mkdtempSync(join(tmpdir(), "pi-btw-test-"));
 after(() => rmSync(tempDir, { recursive: true, force: true }));
@@ -1004,12 +1008,53 @@ async function startPiSession({
 	await session.setModel(resolvedModel);
 
 	const notifications: Array<{ message: string; type?: string }> = [];
+	const mainEditorInputs: string[] = [];
+	const mainEditor: Component & { focused: boolean } = {
+		focused: true,
+		render: () => [],
+		invalidate: () => {},
+		handleInput: (data: string) => {
+			mainEditorInputs.push(data);
+		},
+	};
+	let focusedComp: Component | null = mainEditor;
+	const setFocusedComponent = (next: Component | null) => {
+		if (focusedComp && "focused" in focusedComp) {
+			(focusedComp as Component & { focused: boolean }).focused = false;
+		}
+		focusedComp = next;
+		if (next && "focused" in next) {
+			(next as Component & { focused: boolean }).focused = true;
+		}
+	};
+
 	const { tui } = createMockTui({ columns: 80, rows: 26 });
+	(tui as TUI & { getFocusedComponent(): Component | null }).getFocusedComponent = () => focusedComp;
+
+	const terminalInputListeners = new Set<TerminalInputHandler>();
+	const sendTerminalInput = (data: string): { consumed: boolean } => {
+		let current = data;
+		for (const listener of [...terminalInputListeners]) {
+			const res = listener(current);
+			if (res?.consume) return { consumed: true };
+			if (res?.data !== undefined) current = res.data;
+		}
+		if (current.length > 0) {
+			focusedComp?.handleInput?.(current);
+		}
+		return { consumed: false };
+	};
+
 	let activeOverlay:
 		| {
 				component: Component & { dispose?(): void };
 				close: () => void;
-				options?: { overlay?: boolean; overlayOptions?: OverlayOptions | (() => OverlayOptions) };
+				handle: OverlayHandle;
+				options?: {
+					overlay?: boolean;
+					overlayOptions?: OverlayOptions | (() => OverlayOptions);
+					onHandle?: (handle: OverlayHandle) => void;
+				};
 		  }
 		| undefined;
 
@@ -1017,13 +1062,21 @@ async function startPiSession({
 		notify: (message, type) => {
 			notifications.push({ message, type });
 		},
+		onTerminalInput: (handler) => {
+			terminalInputListeners.add(handler);
+			return () => {
+				terminalInputListeners.delete(handler);
+			};
+		},
 		custom: async (factory, options) => {
 			return await new Promise((resolveDone) => {
 				let closed = false;
 				let component: (Component & { dispose?(): void }) | undefined;
+				let handle: OverlayHandle | undefined;
 				const close = (value?: unknown) => {
 					if (closed) return;
 					closed = true;
+					handle?.hide();
 					component?.dispose?.();
 					if (activeOverlay?.close === close) {
 						activeOverlay = undefined;
@@ -1036,7 +1089,37 @@ async function startPiSession({
 						return;
 					}
 					component = comp;
-					activeOverlay = { component: comp, close, options };
+					const preFocus = focusedComp;
+					let hidden = false;
+					const overlayHandle: OverlayHandle = {
+						hide: () => {
+							if (focusedComp === comp) setFocusedComponent(preFocus);
+						},
+						setHidden: (nextHidden) => {
+							if (hidden === nextHidden) return;
+							hidden = nextHidden;
+							if (hidden) {
+								if (focusedComp === comp) setFocusedComponent(preFocus);
+							} else {
+								setFocusedComponent(comp);
+							}
+						},
+						isHidden: () => hidden,
+						focus: () => {
+							if (!hidden) setFocusedComponent(comp);
+						},
+						unfocus: (unfocusOptions) => {
+							if (focusedComp === comp) {
+								setFocusedComponent(unfocusOptions ? unfocusOptions.target : preFocus);
+							}
+						},
+						isFocused: () => focusedComp === comp,
+						getBounds: () => undefined,
+					};
+					handle = overlayHandle;
+					activeOverlay = { component: comp, close, handle: overlayHandle, options };
+					setFocusedComponent(comp);
+					options?.onHandle?.(overlayHandle);
 				});
 			});
 		},
@@ -1051,6 +1134,12 @@ async function startPiSession({
 		session,
 		calls,
 		notifications,
+		mainEditor,
+		mainEditorInputs,
+		sendTerminalInput,
+		getFocusedComponent: () => focusedComp,
+		setFocusedComponent,
+		getTerminalInputListenerCount: () => terminalInputListeners.size,
 		getActiveOverlay: () => activeOverlay,
 	};
 }
@@ -1686,3 +1775,388 @@ test("end-to-end: Esc while streaming preserves stream in background and /btw re
 	getActiveOverlay()!.component.handleInput?.("\x1b");
 	await run2;
 });
+
+// ============================================================================
+// 6. Focus toggling (shortcuts, visual states, lifecycle, dialog isolation)
+// ============================================================================
+
+test("focus shortcut selects F6 on macOS and Alt+/ on Windows and Linux, ignoring repeats and releases", () => {
+	const mac = getFocusShortcut("darwin");
+	const win = getFocusShortcut("win32");
+	const linux = getFocusShortcut("linux");
+
+	assert.deepEqual(mac, { key: "f6", label: "F6" });
+	assert.deepEqual(win, { key: "alt+/", label: "Alt+/" });
+	assert.deepEqual(linux, { key: "alt+/", label: "Alt+/" });
+
+	// macOS F6: legacy + Kitty press/repeat/release
+	assert.equal(matchFocusShortcut("\x1b[17~", mac), "toggle");
+	assert.equal(matchFocusShortcut("\x1b[17;1:1~", mac), "toggle");
+	assert.equal(matchFocusShortcut("\x1b[17;1:2~", mac), "ignore");
+	assert.equal(matchFocusShortcut("\x1b[17;1:3~", mac), "ignore");
+	assert.equal(matchFocusShortcut("\x1b/", mac), null);
+
+	// Windows/Linux Alt+/: legacy + Kitty press/repeat/release
+	assert.equal(matchFocusShortcut("\x1b/", linux), "toggle");
+	assert.equal(matchFocusShortcut("\x1b[47;3:1u", linux), "toggle");
+	assert.equal(matchFocusShortcut("\x1b[47;3:2u", linux), "ignore");
+	assert.equal(matchFocusShortcut("\x1b[47;3:3u", linux), "ignore");
+	assert.equal(matchFocusShortcut("\x1b[17~", win), null);
+
+	// Unrelated keys never match
+	assert.equal(matchFocusShortcut("a", mac), null);
+	assert.equal(matchFocusShortcut("\x1b", mac), null);
+	assert.equal(matchFocusShortcut("\x1b", linux), null);
+});
+
+test("BtwOverlay updates borders, cursor visibility, and footer hints across focus states and widths", async () => {
+	const [fakeCursorStart = "", fakeCursorEnd = ""] = renderFakeCursor("X").split("X");
+	const taggedTheme = {
+		fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
+		bg: (_color: string, text: string) => text,
+		bold: (text: string) => text,
+		italic: (text: string) => text,
+		underline: (text: string) => text,
+		inverse: (text: string) => text,
+		strikethrough: (text: string) => text,
+	} as unknown as Theme;
+
+	const model = makeModel({ id: "focus-model" });
+	const conv = new SideConversation({
+		snapshot: blankSnapshot,
+		client: {
+			getModel: () => model,
+			getAvailable: () => [model],
+			getThinkingLevel: () => undefined,
+			streamSimple: () => {
+				const stream = createAssistantMessageEventStream();
+				stream.push({
+					type: "done",
+					reason: "stop",
+					message: makeAssistantMessage({ text: "Readable answer", model: model.id }),
+				});
+				stream.end();
+				return stream;
+			},
+		},
+	});
+	await conv.submit("Visible question");
+
+	for (const platform of ["darwin", "linux"] as const) {
+		const shortcut = getFocusShortcut(platform);
+		const { tui, getRenderCount } = createMockTui({ columns: 100, rows: 24 });
+		const overlay = new BtwOverlay({
+			tui,
+			theme: taggedTheme,
+			keybindings: createMockKeybindings(),
+			conversation: conv,
+			size: presets.medium,
+			focusShortcut: shortcut,
+			getModelLabel: () => model.id,
+			done: () => {},
+		});
+
+		const rendersBefore = getRenderCount();
+		overlay.focused = true;
+		assert.equal(getRenderCount(), rendersBefore + 1);
+		overlay.handleInput("d");
+		overlay.handleInput("r");
+
+		const focusedTagged = overlay.render(70).join("\n");
+		assert.match(focusedTagged, /<borderAccent>╭/);
+		assert.doesNotMatch(focusedTagged, /<borderMuted>/);
+		assert.ok(focusedTagged.includes(CURSOR_MARKER), "focused overlay must emit hardware cursor marker");
+		assert.ok(fakeCursorStart && focusedTagged.includes(fakeCursorStart), "focused overlay must emit fake cursor");
+
+		// Footer adapts cleanly across medium (70), small (60), and narrow (50) widths without truncation.
+		const plainThemeOverlay = new BtwOverlay({
+			tui,
+			theme: createMockTheme(),
+			keybindings: createMockKeybindings(),
+			conversation: conv,
+			focusShortcut: shortcut,
+			getModelLabel: () => model.id,
+			done: () => {},
+		});
+		plainThemeOverlay.focused = true;
+		for (const width of [70, 60, 50]) {
+			const lines = plainThemeOverlay.render(width);
+			const footer = stripTerminalSequences(lines.at(-2) ?? "");
+			assert.ok(footer.includes(`${shortcut.label} focus`), `expected focus hint at width ${width}: ${footer}`);
+			assert.ok(!footer.includes("…"), `footer should not truncate at width ${width}: ${footer}`);
+			for (const line of lines) {
+				assert.ok(visibleWidth(line) <= width, `width ${visibleWidth(line)} exceeded ${width}`);
+			}
+		}
+
+		// Unfocused: muted border, hidden cursor, simplified footer, readable conversation content.
+		overlay.focused = false;
+		const unfocusedTagged = overlay.render(70).join("\n");
+		assert.match(unfocusedTagged, /<borderMuted>╭/);
+		assert.doesNotMatch(unfocusedTagged, /<borderAccent>/);
+		assert.ok(!unfocusedTagged.includes(CURSOR_MARKER), "unfocused overlay must hide hardware cursor");
+		if (fakeCursorStart) assert.ok(!unfocusedTagged.includes(fakeCursorStart), "unfocused overlay must hide fake cursor");
+		if (fakeCursorEnd) assert.ok(!unfocusedTagged.includes(fakeCursorEnd));
+		assert.match(unfocusedTagged, new RegExp(`${shortcut.label.replace("+", "\\+")} return to side chat`));
+		assert.match(unfocusedTagged, /<text>Visible question<\/text>/);
+		assert.match(unfocusedTagged, /Readable answer/);
+
+		// Unfocused model picker also switches to muted border, hides cursor, and shows return hint.
+		overlay.focused = true;
+		overlay.handleInput("\x03"); // clear draft
+		for (const ch of "/model\r") overlay.handleInput(ch);
+		overlay.handleInput("f");
+		overlay.focused = false;
+		const unfocusedPicker = overlay.render(70).join("\n");
+		assert.match(unfocusedPicker, /<borderMuted>╭/);
+		assert.doesNotMatch(unfocusedPicker, /<borderAccent>/);
+		assert.ok(!unfocusedPicker.includes(CURSOR_MARKER));
+		if (fakeCursorStart) assert.ok(!unfocusedPicker.includes(fakeCursorStart));
+		assert.match(unfocusedPicker, new RegExp(`${shortcut.label.replace("+", "\\+")} return to side chat`));
+
+		plainThemeOverlay.dispose();
+		overlay.dispose();
+	}
+	conv.dispose();
+});
+
+test("focus toggle switches between overlay and main editor while preserving draft, scroll, picker, and streaming", async (t) => {
+	const shortcut = getFocusShortcut();
+	const togglePress = shortcut.key === "f6" ? "\x1b[17~" : "\x1b/";
+	const toggleRepeat = shortcut.key === "f6" ? "\x1b[17;1:2~" : "\x1b[47;3:2u";
+	const toggleRelease = shortcut.key === "f6" ? "\x1b[17;1:3~" : "\x1b[47;3:3u";
+
+	let sideCalls = 0;
+	const streamGate = deferred<void>();
+	const streamStarted = deferred<void>();
+	let streamAborted = false;
+
+	const {
+		session,
+		mainEditor,
+		mainEditorInputs,
+		sendTerminalInput,
+		getFocusedComponent,
+		getTerminalInputListenerCount,
+		getActiveOverlay,
+	} = await startPiSession({
+		t,
+		providerHandler: ({ options }) => {
+			sideCalls++;
+			const stream = createAssistantMessageEventStream();
+			if (sideCalls === 1) {
+				const longReply = Array.from({ length: 30 }, (_, i) => `Reply line ${i + 1}`).join("\n");
+				const msg = makeAssistantMessage({ text: longReply, provider: "mock-btw", model: "btw-mock" });
+				queueMicrotask(() => {
+					stream.push({ type: "done", reason: "stop", message: msg });
+					stream.end();
+				});
+				return stream;
+			}
+			options?.signal?.addEventListener("abort", () => {
+				streamAborted = true;
+			});
+			const partial = makeAssistantMessage({ text: "Streaming part 1", provider: "mock-btw", model: "small" });
+			queueMicrotask(async () => {
+				stream.push({ type: "start", partial });
+				stream.push({ type: "text_delta", contentIndex: 0, delta: "Streaming part 1", partial });
+				streamStarted.resolve();
+				await streamGate.promise;
+				const doneMsg = makeAssistantMessage({
+					text: "Streaming part 1 + part 2",
+					provider: "mock-btw",
+					model: "small",
+				});
+				stream.push({ type: "text_delta", contentIndex: 0, delta: " + part 2", partial: doneMsg });
+				stream.push({ type: "done", reason: "stop", message: doneMsg });
+				stream.end();
+			});
+			return stream;
+		},
+	});
+
+	assert.equal(getTerminalInputListenerCount(), 0);
+	const run = session.prompt("/btw Show long reply");
+	await waitFor(() => !!getActiveOverlay()?.component.render(76).join("\n").includes("Reply line 30"));
+	assert.equal(getTerminalInputListenerCount(), 1);
+	assert.equal(getActiveOverlay()!.handle.isFocused(), true);
+
+	// Scroll to top and type a draft in the side chat.
+	for (let i = 0; i < 6; i++) sendTerminalInput("\x1b[5~");
+	for (const ch of "side-draft") sendTerminalInput(ch);
+	const view = () => getActiveOverlay()!.component.render(76).map(stripTerminalSequences).join("\n");
+	assert.match(view(), /Reply line 1\b/);
+	assert.match(view(), /side-draft/);
+
+	// Toggle focus to main editor; shortcut is consumed and repeat/release do not toggle back.
+	assert.equal(sendTerminalInput(togglePress).consumed, true);
+	assert.equal(getActiveOverlay()!.handle.isFocused(), false);
+	assert.equal(getFocusedComponent(), mainEditor);
+	assert.equal(sendTerminalInput(toggleRepeat).consumed, true);
+	assert.equal(sendTerminalInput(toggleRelease).consumed, true);
+	assert.equal(getFocusedComponent(), mainEditor);
+	assert.equal(mainEditorInputs.length, 0);
+
+	// Overlay stays visible with unfocused footer while main editor receives keys (including Esc).
+	assert.match(view(), new RegExp(`${shortcut.label.replace("+", "\\+")} return to side chat`));
+	assert.equal(sendTerminalInput("x").consumed, false);
+	assert.equal(sendTerminalInput("\x1b").consumed, false);
+	assert.deepEqual(mainEditorInputs, ["x", "\x1b"]);
+	assert.ok(getActiveOverlay(), "Esc in main editor must not close unfocused overlay");
+
+	// Toggle focus back to overlay: draft and scroll position are preserved.
+	assert.equal(sendTerminalInput(togglePress).consumed, true);
+	assert.equal(getActiveOverlay()!.handle.isFocused(), true);
+	assert.equal(sendTerminalInput(toggleRepeat).consumed, true);
+	assert.equal(getActiveOverlay()!.handle.isFocused(), true);
+	assert.match(view(), /Reply line 1\b/);
+	assert.match(view(), /side-draft/);
+
+	// Open model picker, type search query, toggle away and back: picker state stays intact.
+	sendTerminalInput("\x03"); // clear draft
+	for (const ch of "/model\rsm") sendTerminalInput(ch);
+	assert.match(view(), /mock-btw\/small/);
+	assert.equal(sendTerminalInput(togglePress).consumed, true);
+	assert.equal(getFocusedComponent(), mainEditor);
+	sendTerminalInput("m");
+	assert.equal(mainEditorInputs.at(-1), "m");
+	assert.equal(sendTerminalInput(togglePress).consumed, true);
+	assert.equal(getActiveOverlay()!.handle.isFocused(), true);
+	sendTerminalInput("\r"); // confirm "small" from preserved picker state
+	assert.match(view(), /mock-btw\/small/);
+
+	// Start streaming, toggle to main editor: stream continues without cancelling and renders while unfocused.
+	for (const ch of "Stream while unfocused\r") sendTerminalInput(ch);
+	await streamStarted.promise;
+	assert.equal(sendTerminalInput(togglePress).consumed, true);
+	assert.equal(getFocusedComponent(), mainEditor);
+	assert.equal(streamAborted, false);
+	assert.match(view(), new RegExp(`Streaming.*${shortcut.label.replace("+", "\\+")} return to side chat`));
+
+	streamGate.resolve();
+	await waitFor(() => view().includes("Streaming part 1 + part 2"));
+	assert.equal(streamAborted, false);
+	assert.equal(getFocusedComponent(), mainEditor);
+
+	// Return focus and close cleanly.
+	assert.equal(sendTerminalInput(togglePress).consumed, true);
+	sendTerminalInput("\x1b");
+	await run;
+	assert.equal(getActiveOverlay(), undefined);
+	assert.equal(getTerminalInputListenerCount(), 0);
+});
+
+test("focus toggle respects /btw commands while unfocused, does not steal dialog focus, and cleans up listeners", async (t) => {
+	const shortcut = getFocusShortcut();
+	const togglePress = shortcut.key === "f6" ? "\x1b[17~" : "\x1b/";
+
+	const {
+		session,
+		notifications,
+		mainEditor,
+		mainEditorInputs,
+		sendTerminalInput,
+		getFocusedComponent,
+		setFocusedComponent,
+		getTerminalInputListenerCount,
+		getActiveOverlay,
+	} = await startPiSession({
+		t,
+		providerHandler: () => {
+			const stream = createAssistantMessageEventStream();
+			stream.push({
+				type: "done",
+				reason: "stop",
+				message: makeAssistantMessage({ text: "ok", provider: "mock-btw", model: "btw-mock" }),
+			});
+			stream.end();
+			return stream;
+		},
+	});
+
+	// Shortcut has no effect when overlay is closed.
+	assert.equal(sendTerminalInput(togglePress).consumed, false);
+	assert.deepEqual(mainEditorInputs, [togglePress]);
+
+	// Opening /btw resolves as soon as the overlay mounts so Pi's main prompt loop stays unblocked.
+	await session.prompt("/btw");
+	assert.ok(getActiveOverlay());
+	const firstOverlay = getActiveOverlay()!.component;
+	assert.equal(getTerminalInputListenerCount(), 1);
+
+	// Unfocus overlay, run a real main-agent prompt while overlay remains visible, and check /btw size.
+	assert.equal(sendTerminalInput(togglePress).consumed, true);
+	assert.equal(getFocusedComponent(), mainEditor);
+	await session.prompt("Main prompt while side chat stays visible");
+	assert.match(JSON.stringify(session.messages), /Main prompt while side chat stays visible/);
+	assert.equal(getActiveOverlay()?.component, firstOverlay);
+	assert.equal(getFocusedComponent(), mainEditor);
+	await session.prompt("/btw size");
+	assert.match(notifications.at(-1)!.message, /columns/);
+	assert.equal(getActiveOverlay()?.component, firstOverlay);
+	assert.equal(getFocusedComponent(), mainEditor);
+
+	// /btw resume refocuses the existing overlay without recreating it.
+	await session.prompt("/btw resume");
+	assert.equal(getActiveOverlay()?.component, firstOverlay);
+	assert.equal(getActiveOverlay()?.handle.isFocused(), true);
+	assert.equal(getTerminalInputListenerCount(), 1);
+
+	// Other active Pi dialogs must not have focus stolen (both when unfocused and when interrupting focused overlay).
+	const otherDialogInputs: string[] = [];
+	const otherDialog: Component & { focused: boolean } = {
+		focused: false,
+		render: () => [],
+		invalidate: () => {},
+		handleInput: (data: string) => {
+			otherDialogInputs.push(data);
+		},
+	};
+
+	// Case 1: overlay was unfocused, then another Pi dialog opens.
+	assert.equal(sendTerminalInput(togglePress).consumed, true);
+	setFocusedComponent(otherDialog);
+	assert.equal(sendTerminalInput(togglePress).consumed, false);
+	assert.equal(getFocusedComponent(), otherDialog);
+	assert.deepEqual(otherDialogInputs, [togglePress]);
+
+	// Dialog closes back to main editor -> toggle works again.
+	setFocusedComponent(mainEditor);
+	assert.equal(sendTerminalInput(togglePress).consumed, true);
+	assert.equal(getActiveOverlay()?.handle.isFocused(), true);
+
+	// Case 2: overlay was focused, then another Pi dialog takes focus.
+	setFocusedComponent(otherDialog);
+	assert.equal(sendTerminalInput(togglePress).consumed, false);
+	assert.equal(getFocusedComponent(), otherDialog);
+	setFocusedComponent(mainEditor);
+
+	// /btw fresh while overlay is open & unfocused replaces it and does not leak listeners.
+	await session.prompt("/btw fresh");
+	assert.ok(getActiveOverlay() && getActiveOverlay()!.component !== firstOverlay);
+	assert.equal(getActiveOverlay()?.handle.isFocused(), true);
+	assert.equal(getTerminalInputListenerCount(), 1);
+
+	// Repeated close & open cycles never accumulate listeners.
+	sendTerminalInput("\x1b");
+	assert.equal(getActiveOverlay(), undefined);
+	assert.equal(getTerminalInputListenerCount(), 0);
+
+	await session.prompt("/btw");
+	assert.ok(getActiveOverlay());
+	assert.equal(getTerminalInputListenerCount(), 1);
+
+	// session_start (new) and external disposal both clean up listeners.
+	await session.extensionRunner.emit({ type: "session_start", reason: "new" });
+	assert.equal(getActiveOverlay(), undefined);
+	assert.equal(getTerminalInputListenerCount(), 0);
+
+	await session.prompt("/btw");
+	assert.ok(getActiveOverlay());
+	assert.equal(getTerminalInputListenerCount(), 1);
+	getActiveOverlay()!.component.dispose?.();
+	assert.equal(getTerminalInputListenerCount(), 0);
+	getActiveOverlay()!.close();
+	assert.equal(getTerminalInputListenerCount(), 0);
+});
+

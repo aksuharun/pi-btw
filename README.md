@@ -7,6 +7,7 @@ Ask read-only, context-aware side questions in [Pi](https://pi.dev/) without int
 ## Features
 
 - Opens a floating overlay with scrollable Markdown history, streaming replies, and a multiline input box.
+- Toggle focus between the side chat and Pi's main editor without closing the overlay (**F6** on macOS, **Alt+/** on Windows and Linux).
 - Snapshots the current Pi session context by default, while keeping side messages completely isolated from the main conversation.
 - Runs independently while the main agent is streaming or executing tools.
 - Defaults to Pi's active model and uses Pi's authentication without declaring or executing tools.
@@ -33,7 +34,7 @@ If Pi is already running, run `/reload` or restart Pi. Then type `/btw` to open 
 | `/btw <question>` | Clear the previous side conversation, snapshot main context, and immediately submit `<question>`. |
 | `/btw fresh` | Start an empty side chat without the main conversation, project instructions, or working directory. |
 | `/btw fresh <question>` | Start without inherited context and immediately submit `<question>`. |
-| `/btw resume` | Restore the previous chat, including its context mode, history, and draft. Defaults to `/btw` if none exists. |
+| `/btw resume` | Restore the previous chat, including its context mode, history, and draft. Refocuses an already open overlay, or defaults to `/btw` if none exists. |
 
 ### Overlay size
 
@@ -77,6 +78,7 @@ Size and position apply on the next open. Use `/btw resume` to keep your chat an
 |---|---|
 | `Enter` | Send message |
 | `Shift+Enter` / `Ctrl+J` | Insert newline |
+| `F6` (macOS) / `Alt+/` (Windows, Linux) | Toggle focus between the side chat and the main Pi editor without closing the overlay |
 | `PgUp` / `PgDn`, `Alt+↑/↓`, mouse wheel | Scroll message history (`↑/↓` also scrolls when the input is empty) |
 | `Ctrl+Home` / `Ctrl+End` | Jump to top / bottom |
 | `Ctrl+C` | Cancel active stream, clear draft text, or close when empty and idle |

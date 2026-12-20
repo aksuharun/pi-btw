@@ -1,21 +1,85 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { getBtwCompletions, parseBtwCommand } from "./src/command.ts";
 import { snapshotMainContext } from "./src/context.ts";
 import { SideConversation, type SideModelClient } from "./src/conversation.ts";
 import { configureLayout, loadLayout } from "./src/layout.ts";
 import { overlayOptions, BtwOverlay } from "./src/overlay.ts";
+import { getFocusShortcut, matchFocusShortcut, type FocusShortcut } from "./src/shortcuts.ts";
+
+interface ActiveOverlay {
+	close: () => void;
+	handle?: OverlayHandle;
+	tui: TUI;
+	hostFocus: Component | null | undefined;
+	removeInputListener?: () => void;
+}
+
+function focusedComponent(tui: TUI): Component | null | undefined {
+	if ("getFocusedComponent" in tui && typeof tui.getFocusedComponent === "function") {
+		return (tui as TUI & { getFocusedComponent(): Component | null }).getFocusedComponent();
+	}
+	return undefined;
+}
 
 export default function btw(pi: ExtensionAPI): void {
+	const focusShortcut = getFocusShortcut();
 	let activeSessionCtx: ExtensionContext | undefined;
 	let currentSessionId: string | undefined;
 	let currentConversation: SideConversation | undefined;
-	let closeActiveOverlay: (() => void) | undefined;
+	let activeOverlay: ActiveOverlay | undefined;
 	let shutDown = false;
 
+	function detachOverlay(target: ActiveOverlay): void {
+		const remove = target.removeInputListener;
+		target.removeInputListener = undefined;
+		remove?.();
+		if (activeOverlay === target) {
+			activeOverlay = undefined;
+		}
+	}
+
 	function closeOverlay(): void {
-		const close = closeActiveOverlay;
-		closeActiveOverlay = undefined;
-		close?.();
+		const current = activeOverlay;
+		if (!current) return;
+		detachOverlay(current);
+		current.close();
+	}
+
+	function attachFocusToggle({
+		ctx,
+		entry,
+		shortcut,
+	}: {
+		ctx: ExtensionCommandContext;
+		entry: ActiveOverlay;
+		shortcut: FocusShortcut;
+	}): (() => void) | undefined {
+		if (typeof ctx.ui.onTerminalInput !== "function") return undefined;
+		return ctx.ui.onTerminalInput((data) => {
+			if (activeOverlay !== entry || !entry.handle) return undefined;
+			const match = matchFocusShortcut(data, shortcut);
+			if (!match) return undefined;
+			if (entry.handle.isFocused()) {
+				if (match === "toggle") {
+					entry.handle.unfocus();
+					const nextFocus = focusedComponent(entry.tui);
+					if (nextFocus !== undefined && !entry.handle.isFocused()) {
+						entry.hostFocus = nextFocus;
+					}
+				}
+				return { consume: true };
+			}
+			if (entry.handle.isHidden()) return undefined;
+			const currentFocus = focusedComponent(entry.tui);
+			if (currentFocus !== undefined && currentFocus !== entry.hostFocus) {
+				return undefined;
+			}
+			if (match === "toggle") {
+				entry.handle.focus();
+			}
+			return { consume: true };
+		});
 	}
 
 	function resetConversation(): void {
@@ -96,6 +160,17 @@ export default function btw(pi: ExtensionAPI): void {
 				}
 				return;
 			}
+			if (parsed.action === "resume" && activeOverlay?.handle) {
+				const currentFocus = focusedComponent(activeOverlay.tui);
+				if (currentFocus !== undefined && !activeOverlay.handle.isFocused()) {
+					activeOverlay.hostFocus = currentFocus;
+				}
+				if (activeOverlay.handle.isHidden()) {
+					activeOverlay.handle.setHidden(false);
+				}
+				activeOverlay.handle.focus();
+				return;
+			}
 			const layout = loadLayout();
 
 			closeOverlay();
@@ -108,30 +183,64 @@ export default function btw(pi: ExtensionAPI): void {
 				void conversation.submit(parsed.question);
 			}
 
-			await ctx.ui.custom<void>(
-				(tui, theme, keybindings, done) => {
-					const finish = () => {
-						if (closeActiveOverlay === finish) {
-							closeActiveOverlay = undefined;
-						}
-						done();
-					};
-					closeActiveOverlay = finish;
-					return new BtwOverlay({
-						tui,
-						theme,
-						keybindings,
-						conversation,
-						size: layout.size,
-						getModelLabel: () => (activeSessionCtx ?? ctx).model?.id,
-						done: finish,
-					});
-				},
-				{
-					overlay: true,
-					overlayOptions: overlayOptions(layout),
-				},
-			);
+			let entry: ActiveOverlay | undefined;
+			let settleMounted: (() => void) | undefined;
+			const mounted = new Promise<void>((resolve) => {
+				settleMounted = resolve;
+			});
+
+			void ctx.ui
+				.custom<void>(
+					(tui, theme, keybindings, done) => {
+						const finish = () => {
+							if (entry) detachOverlay(entry);
+							done();
+						};
+						const current: ActiveOverlay = {
+							close: finish,
+							tui,
+							hostFocus: focusedComponent(tui),
+						};
+						entry = current;
+						activeOverlay = current;
+						return new BtwOverlay({
+							tui,
+							theme,
+							keybindings,
+							conversation,
+							size: layout.size,
+							focusShortcut,
+							getModelLabel: () => (activeSessionCtx ?? ctx).model?.id,
+							done: finish,
+							onDispose: () => detachOverlay(current),
+						});
+					},
+					{
+						overlay: true,
+						overlayOptions: overlayOptions(layout),
+						onHandle: (handle) => {
+							if (!entry || activeOverlay !== entry) {
+								handle.hide();
+								settleMounted?.();
+								return;
+							}
+							entry.handle = handle;
+							entry.removeInputListener = attachFocusToggle({ ctx, entry, shortcut: focusShortcut });
+							settleMounted?.();
+						},
+					},
+				)
+				.catch((error) => {
+					if (!shutDown) {
+						ctx.ui.notify(error instanceof Error ? error.message : "Failed to open side chat", "error");
+					}
+				})
+				.finally(() => {
+					if (entry) detachOverlay(entry);
+					settleMounted?.();
+				});
+
+			await mounted;
 		},
 	});
 }

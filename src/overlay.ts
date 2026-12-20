@@ -24,6 +24,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { SideConversation } from "./conversation.ts";
 import type { SideTurn } from "./context.ts";
+import { getFocusShortcut, type FocusShortcut } from "./shortcuts.ts";
 
 function terminalText(text: string): string {
 	return stripTerminalSequences(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
@@ -32,7 +33,14 @@ function terminalText(text: string): string {
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_INTERVAL_MS = 80;
 const OVERLAY_MARGIN = 1;
-const FAKE_CURSOR_MARKER = renderFakeCursor("X").split("X")[0] ?? "";
+const [FAKE_CURSOR_MARKER = "", FAKE_CURSOR_END_MARKER = ""] = renderFakeCursor("X").split("X");
+
+function stripFakeCursor(line: string): string {
+	let result = line;
+	if (FAKE_CURSOR_MARKER) result = result.replaceAll(FAKE_CURSOR_MARKER, "");
+	if (FAKE_CURSOR_END_MARKER) result = result.replaceAll(FAKE_CURSOR_END_MARKER, "");
+	return result;
+}
 
 export function overlayOptions({ size, position: [x, y] }: ReturnType<typeof loadLayout>): OverlayOptions {
 	// Render controls height so short terminals can still fit the input row.
@@ -79,14 +87,28 @@ class ModelPicker {
 		return false;
 	}
 
-	render({ width, height, theme }: { width: number; height: number; theme: Theme }): string[] {
+	render({
+		width,
+		height,
+		theme,
+		focused,
+		focusLabel,
+	}: {
+		width: number;
+		height: number;
+		theme: Theme;
+		focused: boolean;
+		focusLabel: string;
+	}): string[] {
+		const borderColor = focused ? "borderAccent" : "borderMuted";
 		const row = (s: string) =>
-			theme.fg("borderAccent", "│") +
+			theme.fg(borderColor, "│") +
 			padRightVisible({ text: truncateToWidth(s, width, "…"), targetWidth: width }) +
-			theme.fg("borderAccent", "│");
+			theme.fg(borderColor, "│");
+		const inputLine = this.input.render(width)[0] ?? "";
 		const lines = [
 			row(theme.bold(" Side model · ↑↓ move · Enter select · Esc cancel")),
-			row(this.input.render(width)[0] ?? ""),
+			row(focused ? inputLine : stripFakeCursor(inputLine)),
 		];
 		const count = Math.max(1, height - 3);
 		const start = Math.max(0, this.index - count + 1);
@@ -96,7 +118,14 @@ class ModelPicker {
 			lines.push(row(i + start === this.index ? theme.fg("accent", " › " + label) : "   " + label));
 		}
 		lines.push(
-			row(theme.fg("muted", " Next request shares context and chat history with the selected provider.")),
+			row(
+				theme.fg(
+					"muted",
+					focused
+						? " Next request shares context and chat history with the selected provider."
+						: ` ${focusLabel} return to side chat`,
+				),
+			),
 		);
 		return lines.slice(0, height);
 	}
@@ -104,12 +133,14 @@ class ModelPicker {
 
 export interface BtwOverlayOptions {
 	size?: OverlaySize;
+	focusShortcut?: FocusShortcut;
 	tui: TUI;
 	theme: Theme;
 	keybindings: KeybindingsManager;
 	conversation: SideConversation;
 	getModelLabel: () => string | undefined;
 	done: () => void;
+	onDispose?: () => void;
 }
 
 export function resolveMaxOverlayHeight(termRows: number, size: OverlaySize = presets.medium): number {
@@ -145,9 +176,9 @@ function createMarkdownTheme(theme: Theme): MarkdownTheme {
 	};
 }
 
-function createEditorTheme(theme: Theme): EditorTheme {
+function createEditorTheme(theme: Theme, isFocused: () => boolean): EditorTheme {
 	return {
-		borderColor: (text) => theme.fg("border", text),
+		borderColor: (text) => theme.fg(isFocused() ? "border" : "borderMuted", text),
 		selectList: {
 			selectedPrefix: (text) => theme.fg("accent", text),
 			selectedText: (text) => theme.fg("accent", text),
@@ -175,18 +206,21 @@ function buildTopBorder({
 	modelLabel,
 	thinking,
 	fresh,
+	focused,
 }: {
 	fresh: boolean;
+	focused: boolean;
 	width: number;
 	theme: Theme;
 	modelLabel: string | undefined;
 	thinking: string | undefined;
 }): string {
-	const border = (str: string) => theme.fg("borderAccent", str);
+	const border = (str: string) => theme.fg(focused ? "borderAccent" : "borderMuted", str);
 	const innerWidth = Math.max(0, width - 2);
 	if (innerWidth === 0) return border("╭╮").slice(0, width);
 
-	const title = ` ${theme.bold(theme.fg("accent", "/btw"))} ${theme.fg("muted", fresh ? "fresh" : "Side Chat")} `;
+	const titleTag = focused ? theme.bold(theme.fg("accent", "/btw")) : theme.fg("muted", "/btw");
+	const title = ` ${titleTag} ${theme.fg("muted", fresh ? "fresh" : "Side Chat")} `;
 	const status = thinking ? `${thinking} · read-only` : "read-only";
 	const labelSpace = innerWidth - visibleWidth(title) - visibleWidth(`  · ${status} `) - 3;
 	const label =
@@ -220,14 +254,17 @@ function buildDividerLine({
 	editorDivider,
 	linesAbove,
 	linesBelow,
+	focused,
 }: {
 	width: number;
 	theme: Theme;
 	editorDivider: string;
 	linesAbove: number;
 	linesBelow: number;
+	focused: boolean;
 }): string {
-	const border = (str: string) => theme.fg("borderAccent", str);
+	const border = (str: string) => theme.fg(focused ? "borderAccent" : "borderMuted", str);
+	const ruleColor = focused ? "border" : "borderMuted";
 	const innerWidth = Math.max(0, width - 2);
 	if (innerWidth === 0) return border("├┤").slice(0, width);
 
@@ -241,17 +278,17 @@ function buildDividerLine({
 	if (linesBelow > 0) parts.push(`↓ ${linesBelow}`);
 
 	if (parts.length === 0) {
-		return `${border("├")}${theme.fg("border", "─".repeat(innerWidth))}${border("┤")}`;
+		return `${border("├")}${theme.fg(ruleColor, "─".repeat(innerWidth))}${border("┤")}`;
 	}
 
 	const badge = ` ${parts.join(" · ")} `;
 	const badgeWidth = visibleWidth(badge);
 	if (badgeWidth + 2 > innerWidth) {
-		return `${border("├")}${theme.fg("border", "─".repeat(innerWidth))}${border("┤")}`;
+		return `${border("├")}${theme.fg(ruleColor, "─".repeat(innerWidth))}${border("┤")}`;
 	}
 
 	const leftRuleLen = innerWidth - badgeWidth - 1;
-	return `${border("├")}${theme.fg("border", "─".repeat(leftRuleLen))}${theme.fg("muted", badge)}${theme.fg("border", "─")}${border("┤")}`;
+	return `${border("├")}${theme.fg(ruleColor, "─".repeat(leftRuleLen))}${theme.fg("muted", badge)}${theme.fg(ruleColor, "─")}${border("┤")}`;
 }
 
 /**
@@ -274,6 +311,8 @@ export class BtwOverlay implements Component, Focusable {
 	private picker?: ModelPicker;
 	private readonly getModelLabel: () => string | undefined;
 	private readonly done: () => void;
+	private readonly onDispose: (() => void) | undefined;
+	private readonly focusShortcut: FocusShortcut;
 
 	private readonly editor: Editor;
 	private readonly markdownTheme: MarkdownTheme;
@@ -299,15 +338,17 @@ export class BtwOverlay implements Component, Focusable {
 	private readonly size: OverlaySize;
 	constructor(options: BtwOverlayOptions) {
 		this.size = options.size ?? presets.medium;
+		this.focusShortcut = options.focusShortcut ?? getFocusShortcut();
 		this.tui = options.tui;
 		this.theme = options.theme;
 		this.keybindings = options.keybindings;
 		this.conversation = options.conversation;
 		this.getModelLabel = options.getModelLabel;
 		this.done = options.done;
+		this.onDispose = options.onDispose;
 
 		this.markdownTheme = createMarkdownTheme(this.theme);
-		this.editor = new Editor(this.tui, createEditorTheme(this.theme), { paddingX: 1 });
+		this.editor = new Editor(this.tui, createEditorTheme(this.theme, () => this._focused), { paddingX: 1 });
 		if (this.conversation.draft) {
 			this.editor.setText(this.conversation.draft);
 		}
@@ -349,9 +390,12 @@ export class BtwOverlay implements Component, Focusable {
 	}
 
 	set focused(value: boolean) {
+		if (this._focused === value) return;
 		this._focused = value;
+		if (!value) this.cycleNotice = "";
 		this.editor.focused = value;
 		if (this.picker) this.picker.input.focused = value;
+		this.tui.requestRender();
 	}
 
 	private syncSpinner(): void {
@@ -665,14 +709,31 @@ export class BtwOverlay implements Component, Focusable {
 	}
 
 	private renderFooterText(contentWidth: number): string {
+		const focusLabel = this.focusShortcut.label;
+		if (!this.focused) {
+			const hint = `${focusLabel} return to side chat`;
+			if (this.conversation.isStreaming) {
+				const spinner = SPINNER_FRAMES[this.spinnerIndex]!;
+				const raw = `${this.theme.fg("accent", `${spinner} Streaming`)}  ${this.theme.fg("dim", hint)}`;
+				return truncateToWidth(raw, contentWidth, "…");
+			}
+			return truncateToWidth(this.theme.fg("dim", hint), contentWidth, "…");
+		}
 		if (this.cycleNotice) return truncateToWidth(this.theme.fg("warning", this.cycleNotice), contentWidth, "…");
 		if (this.conversation.isStreaming) {
 			const spinner = SPINNER_FRAMES[this.spinnerIndex]!;
-			const raw = `${this.theme.fg("accent", `${spinner} Streaming`)}  ${this.theme.fg("dim", "Ctrl+C cancel · PgUp/PgDn scroll · Esc close")}`;
-			return truncateToWidth(raw, contentWidth, "…");
+			const prefix = `${this.theme.fg("accent", `${spinner} Streaming`)}  `;
+			const fullHint = `Ctrl+C cancel · ${focusLabel} focus · Esc close`;
+			const shortHint = `Ctrl+C cancel · ${focusLabel} focus`;
+			const hint = visibleWidth(prefix) + visibleWidth(fullHint) <= contentWidth ? fullHint : shortHint;
+			return truncateToWidth(`${prefix}${this.theme.fg("dim", hint)}`, contentWidth, "…");
 		}
-		const raw = this.theme.fg("dim", "Ctrl+P model · Shift+Tab reasoning · Esc close");
-		return truncateToWidth(raw, contentWidth, "…");
+		const full = `Ctrl+P model · Shift+Tab reasoning · ${focusLabel} focus · Esc close`;
+		const compact = `Ctrl+P model · Shift+Tab · ${focusLabel} focus · Esc close`;
+		const minimal = `Ctrl+P model · ${focusLabel} focus · Esc close`;
+		const text =
+			visibleWidth(full) <= contentWidth ? full : visibleWidth(compact) <= contentWidth ? compact : minimal;
+		return truncateToWidth(this.theme.fg("dim", text), contentWidth, "…");
 	}
 
 	private layoutEditor({ innerWidth, maxHeight }: { innerWidth: number; maxHeight: number }) {
@@ -714,7 +775,7 @@ export class BtwOverlay implements Component, Focusable {
 		const innerWidth = Math.max(2, safeWidth - 2);
 		const padX = innerWidth >= 6 ? 1 : 0;
 		const contentWidth = Math.max(1, innerWidth - padX * 2);
-		const border = (str: string) => this.theme.fg("borderAccent", str);
+		const border = (str: string) => this.theme.fg(this.focused ? "borderAccent" : "borderMuted", str);
 
 		const maxHeight = resolveMaxOverlayHeight(this.tui.terminal.rows, this.size);
 		const header = buildTopBorder({
@@ -723,12 +784,19 @@ export class BtwOverlay implements Component, Focusable {
 			modelLabel: this.conversation.pinnedLabel ?? this.getModelLabel(),
 			thinking: this.conversation.thinkingLevel,
 			fresh: this.conversation.snapshot === null,
+			focused: this.focused,
 		});
 		const bottom = border("╰" + "─".repeat(innerWidth) + "╯");
 		if (this.picker)
 			return [
 				header,
-				...this.picker.render({ width: innerWidth, height: maxHeight - 2, theme: this.theme }),
+				...this.picker.render({
+					width: innerWidth,
+					height: maxHeight - 2,
+					theme: this.theme,
+					focused: this.focused,
+					focusLabel: this.focusShortcut.label,
+				}),
 				bottom,
 			];
 
@@ -777,10 +845,12 @@ export class BtwOverlay implements Component, Focusable {
 				editorDivider: editorTopBorder,
 				linesAbove,
 				linesBelow,
+				focused: this.focused,
 			}),
 		);
 		for (const editorLine of editorBodyLines) {
-			lines.push(`${border("│")}${padRightVisible({ text: editorLine, targetWidth: innerWidth })}${border("│")}`);
+			const visibleLine = this.focused ? editorLine : stripFakeCursor(editorLine);
+			lines.push(`${border("│")}${padRightVisible({ text: visibleLine, targetWidth: innerWidth })}${border("│")}`);
 		}
 		if (maxHeight >= 6) {
 			lines.push(
@@ -810,5 +880,6 @@ export class BtwOverlay implements Component, Focusable {
 		this.stopSpinner();
 		this.unsubscribe();
 		this.markdownByTurn.clear();
+		this.onDispose?.();
 	}
 }
