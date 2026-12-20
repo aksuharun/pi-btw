@@ -24,6 +24,12 @@ import {
 } from "@earendil-works/pi-tui";
 import type { SideConversation } from "./conversation.ts";
 import type { SideTurn } from "./context.ts";
+import {
+	formatRelativeTime,
+	formatTimeRemaining,
+	type SavedConversationMeta,
+	type SavedConversationSummary,
+} from "./history.ts";
 import { getFocusShortcut, type FocusShortcut } from "./shortcuts.ts";
 
 function terminalText(text: string): string {
@@ -131,6 +137,118 @@ class ModelPicker {
 	}
 }
 
+export type OverlaySaveResult =
+	| { status: "saved"; title: string; replacedTitle?: string }
+	| { status: "error"; message: string }
+	| {
+			status: "limit_reached";
+			scope: "project" | "global";
+			limit: number;
+			candidates: SavedConversationSummary[];
+			replace: (target: SavedConversationSummary) => OverlaySaveResult;
+	  };
+
+class ReplacePicker {
+	private index = 0;
+	private readonly scope: "project" | "global";
+	private readonly limit: number;
+	private readonly candidates: SavedConversationSummary[];
+	private readonly now: () => number;
+	private readonly onSelect: (candidate: SavedConversationSummary) => void;
+	private readonly onCancel: () => void;
+
+	constructor({
+		scope,
+		limit,
+		candidates,
+		now,
+		onSelect,
+		onCancel,
+	}: {
+		scope: "project" | "global";
+		limit: number;
+		candidates: SavedConversationSummary[];
+		now: () => number;
+		onSelect: (candidate: SavedConversationSummary) => void;
+		onCancel: () => void;
+	}) {
+		this.scope = scope;
+		this.limit = limit;
+		this.candidates = candidates;
+		this.now = now;
+		this.onSelect = onSelect;
+		this.onCancel = onCancel;
+	}
+
+	handleInput(data: string): boolean {
+		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
+			this.onCancel();
+			return true;
+		}
+		if (matchesKey(data, "enter")) {
+			const choice = this.candidates[this.index];
+			if (!choice) return false;
+			this.onSelect(choice);
+			return true;
+		}
+		if (matchesKey(data, "up")) {
+			this.index = Math.max(0, this.index - 1);
+		} else if (matchesKey(data, "down")) {
+			this.index = Math.min(this.candidates.length - 1, this.index + 1);
+		}
+		return false;
+	}
+
+	render({
+		width,
+		height,
+		theme,
+		focused,
+		focusLabel,
+	}: {
+		width: number;
+		height: number;
+		theme: Theme;
+		focused: boolean;
+		focusLabel: string;
+	}): string[] {
+		const borderColor = focused ? "borderAccent" : "borderMuted";
+		const row = (s: string) =>
+			theme.fg(borderColor, "│") +
+			padRightVisible({ text: truncateToWidth(s, width, "…"), targetWidth: width }) +
+			theme.fg(borderColor, "│");
+
+		const scopeLabel = this.scope === "project" ? "Project" : "Global";
+		const lines = [
+			row(theme.bold(` ${scopeLabel} limit (${this.limit}/${this.limit}) · Replace a saved chat · Enter select · Esc cancel`)),
+		];
+
+		const count = Math.max(1, height - 2);
+		const start = Math.max(0, this.index - count + 1);
+		const currentNow = this.now();
+		for (const [i, item] of this.candidates.slice(start, start + count).entries()) {
+			const cleanTitle = terminalText(item.title).replace(/[\n\t]/g, " ");
+			const prefix =
+				this.scope === "global" ? `[${terminalText(item.projectName).replace(/[\n\t]/g, " ")}] ` : "";
+			const meta = `${item.messageCount} msgs · ${formatRelativeTime(item.updatedAt, currentNow)}`;
+			const label = `${prefix}${cleanTitle} · ${meta}`;
+			lines.push(row(i + start === this.index ? theme.fg("accent", " › " + label) : "   " + label));
+		}
+
+		lines.push(
+			row(
+				theme.fg(
+					"muted",
+					focused
+						? " Replacing permanently deletes the chosen saved conversation."
+						: ` ${focusLabel} return to side chat`,
+				),
+			),
+		);
+		return lines.slice(0, height);
+	}
+}
+
 export interface BtwOverlayOptions {
 	size?: OverlaySize;
 	focusShortcut?: FocusShortcut;
@@ -141,6 +259,8 @@ export interface BtwOverlayOptions {
 	getModelLabel: () => string | undefined;
 	done: () => void;
 	onDispose?: () => void;
+	onSave?: (customTitle?: string) => OverlaySaveResult;
+	now?: () => number;
 }
 
 export function resolveMaxOverlayHeight(termRows: number, size: OverlaySize = presets.medium): number {
@@ -207,6 +327,8 @@ function buildTopBorder({
 	thinking,
 	fresh,
 	focused,
+	savedMeta,
+	now,
 }: {
 	fresh: boolean;
 	focused: boolean;
@@ -214,36 +336,83 @@ function buildTopBorder({
 	theme: Theme;
 	modelLabel: string | undefined;
 	thinking: string | undefined;
+	savedMeta?: SavedConversationMeta;
+	now: number;
 }): string {
 	const border = (str: string) => theme.fg(focused ? "borderAccent" : "borderMuted", str);
 	const innerWidth = Math.max(0, width - 2);
 	if (innerWidth === 0) return border("╭╮").slice(0, width);
 
 	const titleTag = focused ? theme.bold(theme.fg("accent", "/btw")) : theme.fg("muted", "/btw");
-	const title = ` ${titleTag} ${theme.fg("muted", fresh ? "fresh" : "Side Chat")} `;
+	const savedTag = focused ? theme.fg("accent", "Saved") : theme.fg("muted", "Saved");
+	const titleCandidates: string[] = savedMeta
+		? (() => {
+				const remaining = formatTimeRemaining(savedMeta.expiresAt, now);
+				return [
+					` ${titleTag} ${theme.fg("muted", fresh ? "fresh ·" : "Side chat ·")} ${savedTag} ${theme.fg("muted", `· Expires in ${remaining}`)} `,
+					` ${titleTag} ${theme.fg("muted", fresh ? "fresh ·" : "·")} ${savedTag} ${theme.fg("muted", `· Expires in ${remaining}`)} `,
+					` ${titleTag} ${theme.fg("muted", fresh ? "fresh ·" : "·")} ${savedTag} ${theme.fg("muted", `· ${remaining}`)} `,
+					` ${titleTag} ${theme.fg("muted", fresh ? "fresh · Saved" : "Saved")} `,
+					` ${titleTag} `,
+				];
+			})()
+		: [
+				` ${titleTag} ${theme.fg("muted", fresh ? "fresh · Ephemeral" : "Side chat · Ephemeral")} `,
+				` ${titleTag} ${theme.fg("muted", fresh ? "fresh · Ephemeral" : "· Ephemeral")} `,
+				` ${titleTag} ${theme.fg("muted", fresh ? "fresh" : "Side chat")} `,
+				` ${titleTag} `,
+			];
+
 	const status = thinking ? `${thinking} · read-only` : "read-only";
-	const labelSpace = innerWidth - visibleWidth(title) - visibleWidth(`  · ${status} `) - 3;
-	const label =
-		modelLabel && labelSpace >= 6
-			? truncateToWidth(terminalText(modelLabel).replace(/[\n\t]/g, " "), labelSpace, "…")
-			: "";
-	const rightRaw = label ? ` ${label} · ${status} ` : ` ${status} `;
-	const right = theme.fg("dim", rightRaw);
+	const cleanModel = modelLabel ? terminalText(modelLabel).replace(/[\n\t]/g, " ") : "";
+	const fullRightRaw = cleanModel ? ` ${cleanModel} · ${status} ` : ` ${status} `;
 
-	const titleWidth = visibleWidth(title);
-	const rightWidth = visibleWidth(right);
-
-	if (titleWidth + rightWidth + 3 <= innerWidth) {
-		const middleLen = innerWidth - 1 - titleWidth - rightWidth - 1;
-		return `${border("╭─")}${title}${border("─".repeat(middleLen))}${right}${border("─╮")}`;
+	// 1. Prefer the richest title that fits alongside the full model + status label.
+	for (const title of titleCandidates) {
+		const titleWidth = visibleWidth(title);
+		const rightWidth = visibleWidth(fullRightRaw);
+		if (titleWidth + rightWidth + 3 <= innerWidth) {
+			const middleLen = innerWidth - 1 - titleWidth - rightWidth - 1;
+			return `${border("╭─")}${title}${border("─".repeat(middleLen))}${theme.fg("dim", fullRightRaw)}${border("─╮")}`;
+		}
 	}
 
-	if (titleWidth + 2 <= innerWidth) {
-		const rightLen = innerWidth - 1 - titleWidth;
-		return `${border("╭─")}${title}${border("─".repeat(rightLen))}${border("╮")}`;
+	// 2. Otherwise allow truncating the model label while keeping status visible.
+	for (const title of titleCandidates) {
+		const titleWidth = visibleWidth(title);
+		const labelSpace = innerWidth - titleWidth - visibleWidth(`  · ${status} `) - 3;
+		if (cleanModel && labelSpace >= 6) {
+			const label = truncateToWidth(cleanModel, labelSpace, "…");
+			const rightRaw = ` ${label} · ${status} `;
+			const rightWidth = visibleWidth(rightRaw);
+			if (titleWidth + rightWidth + 3 <= innerWidth) {
+				const middleLen = innerWidth - 1 - titleWidth - rightWidth - 1;
+				return `${border("╭─")}${title}${border("─".repeat(middleLen))}${theme.fg("dim", rightRaw)}${border("─╮")}`;
+			}
+		}
 	}
 
-	const compact = truncateToWidth(title, innerWidth, "…");
+	// 3. Fit title + status only.
+	const statusRaw = ` ${status} `;
+	for (const title of titleCandidates) {
+		const titleWidth = visibleWidth(title);
+		const rightWidth = visibleWidth(statusRaw);
+		if (titleWidth + rightWidth + 3 <= innerWidth) {
+			const middleLen = innerWidth - 1 - titleWidth - rightWidth - 1;
+			return `${border("╭─")}${title}${border("─".repeat(middleLen))}${theme.fg("dim", statusRaw)}${border("─╮")}`;
+		}
+	}
+
+	// 4. Fit title alone.
+	for (const title of titleCandidates) {
+		const titleWidth = visibleWidth(title);
+		if (titleWidth + 2 <= innerWidth) {
+			const rightLen = innerWidth - 1 - titleWidth;
+			return `${border("╭─")}${title}${border("─".repeat(rightLen))}${border("╮")}`;
+		}
+	}
+
+	const compact = truncateToWidth(titleCandidates.at(-1)!, innerWidth, "…");
 	const rest = Math.max(0, innerWidth - visibleWidth(compact));
 	return `${border("╭")}${compact}${border("─".repeat(rest))}${border("╮")}`;
 }
@@ -309,9 +478,12 @@ export class BtwOverlay implements Component, Focusable {
 	private readonly keybindings: KeybindingsManager;
 	private readonly conversation: SideConversation;
 	private picker?: ModelPicker;
+	private replacePicker?: ReplacePicker;
 	private readonly getModelLabel: () => string | undefined;
 	private readonly done: () => void;
 	private readonly onDispose: (() => void) | undefined;
+	private readonly onSave: ((customTitle?: string) => OverlaySaveResult) | undefined;
+	private readonly now: () => number;
 	private readonly focusShortcut: FocusShortcut;
 
 	private readonly editor: Editor;
@@ -346,6 +518,8 @@ export class BtwOverlay implements Component, Focusable {
 		this.getModelLabel = options.getModelLabel;
 		this.done = options.done;
 		this.onDispose = options.onDispose;
+		this.onSave = options.onSave;
+		this.now = options.now ?? (() => Date.now());
 
 		this.markdownTheme = createMarkdownTheme(this.theme);
 		this.editor = new Editor(this.tui, createEditorTheme(this.theme, () => this._focused), { paddingX: 1 });
@@ -370,6 +544,11 @@ export class BtwOverlay implements Component, Focusable {
 				this.tui.requestRender();
 				return;
 			}
+			if (trimmed === "/save" || /^\/save\s/.test(trimmed)) {
+				const customTitle = trimmed === "/save" ? undefined : trimmed.slice(5).trim() || undefined;
+				this.handleSaveCommand(customTitle);
+				return;
+			}
 			this.followEnd = true;
 			void this.conversation.submit(trimmed);
 		};
@@ -392,7 +571,7 @@ export class BtwOverlay implements Component, Focusable {
 	set focused(value: boolean) {
 		if (this._focused === value) return;
 		this._focused = value;
-		if (!value) this.cycleNotice = "";
+		if (!value) this.footerNotice = undefined;
 		this.editor.focused = value;
 		if (this.picker) this.picker.input.focused = value;
 		this.tui.requestRender();
@@ -459,14 +638,55 @@ export class BtwOverlay implements Component, Focusable {
 		this.tui.requestRender();
 	}
 
-	private cycleNotice = "";
+	private footerNotice?: { text: string; tone: "info" | "warning" };
+
+	private applySaveResult(result: OverlaySaveResult): void {
+		if (result.status === "saved") {
+			this.footerNotice = {
+				text: result.replacedTitle
+					? `Replaced "${result.replacedTitle}" · Saved: ${result.title}`
+					: `Saved: ${result.title}`,
+				tone: "info",
+			};
+			this.tui.requestRender();
+			return;
+		}
+		if (result.status === "error") {
+			this.footerNotice = { text: result.message, tone: "warning" };
+			this.tui.requestRender();
+			return;
+		}
+		this.replacePicker = new ReplacePicker({
+			scope: result.scope,
+			limit: result.limit,
+			candidates: result.candidates,
+			now: this.now,
+			onSelect: (candidate) => {
+				const next = result.replace(candidate);
+				this.applySaveResult(next);
+			},
+			onCancel: () => {
+				this.footerNotice = { text: "Save cancelled · Side chat remains ephemeral", tone: "warning" };
+			},
+		});
+		this.tui.requestRender();
+	}
+
+	private handleSaveCommand(customTitle?: string): void {
+		if (!this.onSave) {
+			this.footerNotice = { text: "Saving is not available in this session", tone: "warning" };
+			this.tui.requestRender();
+			return;
+		}
+		this.applySaveResult(this.onSave(customTitle));
+	}
 
 	private handleModelCycle(data: string): boolean {
 		const forward = this.keybindings.matches(data, "app.model.cycleForward");
 		if (!forward && !this.keybindings.matches(data, "app.model.cycleBackward")) return false;
-		this.cycleNotice = this.conversation.cycleModel(forward ? 1 : -1)
-			? ""
-			: "No available models in scope · /model to select";
+		this.footerNotice = this.conversation.cycleModel(forward ? 1 : -1)
+			? undefined
+			: { text: "No available models in scope · /model to select", tone: "warning" };
 		this.tui.requestRender();
 		return true;
 	}
@@ -477,6 +697,11 @@ export class BtwOverlay implements Component, Focusable {
 	}
 
 	handleInput(data: string): void {
+		if (this.replacePicker) {
+			if (this.replacePicker.handleInput(data)) this.replacePicker = undefined;
+			this.tui.requestRender();
+			return;
+		}
 		if (this.picker) {
 			if (this.picker.handleInput(data)) this.picker = undefined;
 			this.tui.requestRender();
@@ -502,9 +727,11 @@ export class BtwOverlay implements Component, Focusable {
 			return;
 		}
 
-		this.cycleNotice = "";
+		this.footerNotice = undefined;
 		if (this.keybindings.matches(data, "app.thinking.cycle")) {
-			if (!this.conversation.cycleThinking()) this.cycleNotice = "No other reasoning levels for this model";
+			if (!this.conversation.cycleThinking()) {
+				this.footerNotice = { text: "No other reasoning levels for this model", tone: "warning" };
+			}
 			this.tui.requestRender();
 			return;
 		}
@@ -553,7 +780,7 @@ export class BtwOverlay implements Component, Focusable {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		if (this.picker) return { handled: true };
+		if (this.picker || this.replacePicker) return { handled: true };
 		if (event.type === "wheel") {
 			const delta = event.wheelDelta ?? 0;
 			if (delta !== 0) {
@@ -613,7 +840,7 @@ export class BtwOverlay implements Component, Focusable {
 			...wrapTextWithAnsi(
 				this.theme.fg(
 					"text",
-					"Ask a quick side question without interrupting the main agent. Type /model to choose a side model.",
+					"Ask a quick side question without interrupting the main agent. Type /model to choose a side model or /save to persist this chat.",
 				),
 				contentWidth,
 			),
@@ -719,7 +946,10 @@ export class BtwOverlay implements Component, Focusable {
 			}
 			return truncateToWidth(this.theme.fg("dim", hint), contentWidth, "…");
 		}
-		if (this.cycleNotice) return truncateToWidth(this.theme.fg("warning", this.cycleNotice), contentWidth, "…");
+		if (this.footerNotice) {
+			const color = this.footerNotice.tone === "warning" ? "warning" : "accent";
+			return truncateToWidth(this.theme.fg(color, terminalText(this.footerNotice.text)), contentWidth, "…");
+		}
 		if (this.conversation.isStreaming) {
 			const spinner = SPINNER_FRAMES[this.spinnerIndex]!;
 			const prefix = `${this.theme.fg("accent", `${spinner} Streaming`)}  `;
@@ -785,8 +1015,22 @@ export class BtwOverlay implements Component, Focusable {
 			thinking: this.conversation.thinkingLevel,
 			fresh: this.conversation.snapshot === null,
 			focused: this.focused,
+			savedMeta: this.conversation.savedMeta,
+			now: this.now(),
 		});
 		const bottom = border("╰" + "─".repeat(innerWidth) + "╯");
+		if (this.replacePicker)
+			return [
+				header,
+				...this.replacePicker.render({
+					width: innerWidth,
+					height: maxHeight - 2,
+					theme: this.theme,
+					focused: this.focused,
+					focusLabel: this.focusShortcut.label,
+				}),
+				bottom,
+			];
 		if (this.picker)
 			return [
 				header,

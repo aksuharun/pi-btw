@@ -3,8 +3,16 @@ import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { getBtwCompletions, parseBtwCommand } from "./src/command.ts";
 import { snapshotMainContext } from "./src/context.ts";
 import { SideConversation, type SideModelClient } from "./src/conversation.ts";
+import {
+	formatRelativeTime,
+	resolveProjectIdentity,
+	SideHistoryStore,
+	type ProjectIdentity,
+	type SavedConversation,
+} from "./src/history.ts";
+import { HistoryPickerOverlay, type HistoryPickerResult } from "./src/history-picker.ts";
 import { configureLayout, loadLayout } from "./src/layout.ts";
-import { overlayOptions, BtwOverlay } from "./src/overlay.ts";
+import { BtwOverlay, overlayOptions, type OverlaySaveResult } from "./src/overlay.ts";
 import { getFocusShortcut, matchFocusShortcut, type FocusShortcut } from "./src/shortcuts.ts";
 
 interface ActiveOverlay {
@@ -24,11 +32,21 @@ function focusedComponent(tui: TUI): Component | null | undefined {
 
 export default function btw(pi: ExtensionAPI): void {
 	const focusShortcut = getFocusShortcut();
+	const historyStore = new SideHistoryStore();
 	let activeSessionCtx: ExtensionContext | undefined;
 	let currentSessionId: string | undefined;
 	let currentConversation: SideConversation | undefined;
 	let activeOverlay: ActiveOverlay | undefined;
+	let closeHistoryPicker: (() => void) | undefined;
 	let shutDown = false;
+
+	function pruneExpiredQuietly(): void {
+		try {
+			historyStore.pruneExpired();
+		} catch {
+			// Never disrupt session lifecycle on storage errors.
+		}
+	}
 
 	function detachOverlay(target: ActiveOverlay): void {
 		const remove = target.removeInputListener;
@@ -40,6 +58,9 @@ export default function btw(pi: ExtensionAPI): void {
 	}
 
 	function closeOverlay(): void {
+		const closePicker = closeHistoryPicker;
+		closeHistoryPicker = undefined;
+		closePicker?.();
 		const current = activeOverlay;
 		if (!current) return;
 		detachOverlay(current);
@@ -88,6 +109,94 @@ export default function btw(pi: ExtensionAPI): void {
 		currentConversation = undefined;
 	}
 
+	function createPersistenceHandler(project: ProjectIdentity): (conversation: SideConversation) => void {
+		return (conversation) => {
+			if (!conversation.isSaved || !conversation.hasCompletedTurns) return;
+			const check = historyStore.checkSaveLimit(project.hash, conversation.id);
+			if (check.status !== "update" && check.status !== "ok") {
+				conversation.markUnsaved();
+				return;
+			}
+			const saved = conversation.toSavedConversation({ project });
+			const meta = historyStore.save(saved);
+			conversation.markSaved(meta);
+		};
+	}
+
+	function attemptSave({
+		conversation,
+		project,
+		customTitle,
+	}: {
+		conversation: SideConversation;
+		project: ProjectIdentity;
+		customTitle?: string;
+	}): OverlaySaveResult {
+		if (!conversation.hasCompletedTurns) {
+			return {
+				status: "error",
+				message: conversation.isStreaming
+					? "Wait for a reply to finish before saving this side chat."
+					: "Ask at least one question before saving this side chat.",
+			};
+		}
+
+		const commitSave = (replacedTitle?: string): OverlaySaveResult => {
+			const saved = conversation.toSavedConversation({ project, customTitle });
+			const meta = historyStore.save(saved);
+			conversation.setPersistenceHandler(createPersistenceHandler(project));
+			conversation.markSaved(meta);
+			return { status: "saved", title: meta.title, replacedTitle };
+		};
+
+		try {
+			const check = historyStore.checkSaveLimit(project.hash, conversation.id);
+			if (check.status === "ok" || check.status === "update") {
+				return commitSave();
+			}
+			return {
+				status: "limit_reached",
+				scope: check.status === "project_limit" ? "project" : "global",
+				limit: check.limit,
+				candidates: check.candidates,
+				replace: (target) => {
+					try {
+						historyStore.delete(target.projectHash, target.id);
+						if (currentConversation?.id === target.id && currentConversation !== conversation) {
+							currentConversation.markUnsaved();
+						}
+						return commitSave(target.title);
+					} catch (error) {
+						return {
+							status: "error",
+							message: error instanceof Error ? error.message : "Failed to save side chat.",
+						};
+					}
+				},
+			};
+		} catch (error) {
+			return {
+				status: "error",
+				message: error instanceof Error ? error.message : "Failed to save side chat.",
+			};
+		}
+	}
+
+	function touchIfSaved(conversation: SideConversation): void {
+		const meta = conversation.savedMeta;
+		if (!meta) return;
+		try {
+			const refreshed = historyStore.touch(meta.projectHash, conversation.id);
+			if (refreshed) {
+				conversation.markSaved(refreshed);
+			} else {
+				conversation.markUnsaved();
+			}
+		} catch {
+			// Ignore storage touch failures.
+		}
+	}
+
 	function openConversation(ctx: ExtensionCommandContext, fresh: boolean): SideConversation {
 		resetConversation();
 		currentConversation = new SideConversation({
@@ -108,8 +217,81 @@ export default function btw(pi: ExtensionAPI): void {
 		};
 	}
 
+	async function mountOverlay({
+		ctx,
+		conversation,
+		project,
+		layout,
+	}: {
+		ctx: ExtensionCommandContext;
+		conversation: SideConversation;
+		project: ProjectIdentity;
+		layout: ReturnType<typeof loadLayout>;
+	}): Promise<void> {
+		let entry: ActiveOverlay | undefined;
+		let settleMounted: (() => void) | undefined;
+		const mounted = new Promise<void>((resolve) => {
+			settleMounted = resolve;
+		});
+
+		void ctx.ui
+			.custom<void>(
+				(tui, theme, keybindings, done) => {
+					const finish = () => {
+						if (entry) detachOverlay(entry);
+						done();
+					};
+					const current: ActiveOverlay = {
+						close: finish,
+						tui,
+						hostFocus: focusedComponent(tui),
+					};
+					entry = current;
+					activeOverlay = current;
+					return new BtwOverlay({
+						tui,
+						theme,
+						keybindings,
+						conversation,
+						size: layout.size,
+						focusShortcut,
+						getModelLabel: () => (activeSessionCtx ?? ctx).model?.id,
+						done: finish,
+						onDispose: () => detachOverlay(current),
+						onSave: (customTitle) => attemptSave({ conversation, project, customTitle }),
+					});
+				},
+				{
+					overlay: true,
+					overlayOptions: overlayOptions(layout),
+					onHandle: (handle) => {
+						if (!entry || activeOverlay !== entry) {
+							handle.hide();
+							settleMounted?.();
+							return;
+						}
+						entry.handle = handle;
+						entry.removeInputListener = attachFocusToggle({ ctx, entry, shortcut: focusShortcut });
+						settleMounted?.();
+					},
+				},
+			)
+			.catch((error) => {
+				if (!shutDown) {
+					ctx.ui.notify(error instanceof Error ? error.message : "Failed to open side chat", "error");
+				}
+			})
+			.finally(() => {
+				if (entry) detachOverlay(entry);
+				settleMounted?.();
+			});
+
+		await mounted;
+	}
+
 	pi.on("session_start", (event, ctx) => {
 		shutDown = false;
+		pruneExpiredQuietly();
 		const nextSessionId = ctx.sessionManager.getSessionId();
 		if (
 			currentSessionId !== undefined &&
@@ -158,7 +340,163 @@ export default function btw(pi: ExtensionAPI): void {
 			}
 			return;
 		}
+
+		const project = resolveProjectIdentity(ctx.cwd);
+
+		if (parsed.action === "save") {
+			if (!currentConversation) {
+				ctx.ui.notify("No active side conversation to save.", "warning");
+				return;
+			}
+			const result = attemptSave({ conversation: currentConversation, project, customTitle: parsed.title });
+			if (result.status === "saved") {
+				ctx.ui.notify(`Side chat saved: ${result.title}`, "info");
+				return;
+			}
+			if (result.status === "error") {
+				ctx.ui.notify(result.message, "warning");
+				return;
+			}
+
+			const now = Date.now();
+			const optionLabels = result.candidates.map((item, i) => {
+				const prefix = result.scope === "global" ? `[${item.projectName}] ` : "";
+				return `${i + 1}. ${prefix}${item.title} (${item.messageCount} msgs · ${formatRelativeTime(item.updatedAt, now)})`;
+			});
+			const promptTitle =
+				result.scope === "project"
+					? `Project limit (${result.limit}/${result.limit}) reached — replace a saved side chat?`
+					: `Global limit (${result.limit}/${result.limit}) reached — replace a saved side chat?`;
+			const chosen = await ctx.ui.select(promptTitle, optionLabels);
+			if (shutDown) return;
+			if (!chosen) {
+				ctx.ui.notify("Save cancelled. Side chat remains ephemeral.", "info");
+				return;
+			}
+			const chosenIndex = optionLabels.indexOf(chosen);
+			const target = result.candidates[chosenIndex];
+			if (!target) {
+				ctx.ui.notify("Save cancelled. Side chat remains ephemeral.", "info");
+				return;
+			}
+			const replaced = result.replace(target);
+			if (replaced.status === "saved") {
+				ctx.ui.notify(`Replaced "${replaced.replacedTitle}" and saved "${replaced.title}".`, "info");
+			} else if (replaced.status === "error") {
+				ctx.ui.notify(replaced.message, "error");
+			}
+			return;
+		}
+
+		if (parsed.action === "clear") {
+			if (parsed.scope === "all") {
+				const deleted = historyStore.clearProject(project.hash);
+				const hadActive = !!currentConversation;
+				resetConversation();
+				if (deleted > 0) {
+					ctx.ui.notify(
+						`Cleared ${deleted} saved side ${deleted === 1 ? "conversation" : "conversations"} for this project.`,
+						"info",
+					);
+				} else if (hadActive) {
+					ctx.ui.notify("Cleared active side chat (no saved conversations for this project).", "info");
+				} else {
+					ctx.ui.notify("No saved side conversations to clear for this project.", "info");
+				}
+				return;
+			}
+
+			if (!currentConversation) {
+				ctx.ui.notify("No active side conversation to clear.", "info");
+				return;
+			}
+			const savedMeta = currentConversation.savedMeta;
+			const removedFromDisk = savedMeta ? historyStore.delete(savedMeta.projectHash, currentConversation.id) : false;
+			resetConversation();
+			ctx.ui.notify(
+				removedFromDisk ? "Side chat cleared and deleted from saved history." : "Side chat cleared.",
+				"info",
+			);
+			return;
+		}
+
+		if (parsed.action === "history") {
+			const items = historyStore.listProject(project.hash);
+			if (items.length === 0) {
+				ctx.ui.notify(
+					`No saved side conversations for this project. Use ${command} save to keep one.`,
+					"info",
+				);
+				return;
+			}
+
+			closeOverlay();
+			const layout = loadLayout();
+			const result = await ctx.ui.custom<HistoryPickerResult>(
+				(tui, theme, _keybindings, done) => {
+					const finish = (pickerResult: HistoryPickerResult) => {
+						if (closeHistoryPicker === cancel) closeHistoryPicker = undefined;
+						done(pickerResult);
+					};
+					const cancel = () => finish({ action: "cancel", deletedCount: 0 });
+					closeHistoryPicker = cancel;
+					return new HistoryPickerOverlay({
+						tui,
+						theme,
+						items,
+						size: layout.size,
+						onDelete: (target) => {
+							const deleted = historyStore.delete(target.projectHash, target.id);
+							if (deleted && currentConversation?.id === target.id) {
+								currentConversation.markUnsaved();
+							}
+							return deleted;
+						},
+						done: finish,
+					});
+				},
+				{
+					overlay: true,
+					overlayOptions: overlayOptions(layout),
+				},
+			);
+			closeHistoryPicker = undefined;
+			if (shutDown) return;
+
+			if (!result || result.action !== "resume") {
+				if (result?.deletedCount) {
+					ctx.ui.notify(
+						`Deleted ${result.deletedCount} saved side ${result.deletedCount === 1 ? "conversation" : "conversations"}.`,
+						"info",
+					);
+				}
+				return;
+			}
+
+			const saved = historyStore.load(result.item.projectHash, result.item.id);
+			if (!saved) {
+				ctx.ui.notify("That saved side conversation has expired or was removed.", "warning");
+				return;
+			}
+
+			const freshMeta = historyStore.touch(saved.projectHash, saved.id);
+			const restored: SavedConversation = freshMeta ? { ...saved, updatedAt: freshMeta.updatedAt } : saved;
+
+			resetConversation();
+			const conversation = SideConversation.fromSaved({
+				saved: restored,
+				client: createModelClient(ctx),
+				onPersist: createPersistenceHandler(project),
+			});
+			currentConversation = conversation;
+			await mountOverlay({ ctx, conversation, project, layout: loadLayout() });
+			return;
+		}
+
 		if (parsed.action === "resume" && activeOverlay?.handle) {
+			if (currentConversation) {
+				touchIfSaved(currentConversation);
+			}
 			const currentFocus = focusedComponent(activeOverlay.tui);
 			if (currentFocus !== undefined && !activeOverlay.handle.isFocused()) {
 				activeOverlay.hostFocus = currentFocus;
@@ -169,6 +507,8 @@ export default function btw(pi: ExtensionAPI): void {
 			activeOverlay.handle.focus();
 			return;
 		}
+
+		pruneExpiredQuietly();
 		const layout = loadLayout();
 
 		closeOverlay();
@@ -177,73 +517,20 @@ export default function btw(pi: ExtensionAPI): void {
 				? currentConversation
 				: openConversation(ctx, parsed.action === "fresh");
 
+		if (parsed.action === "resume" && conversation.isSaved) {
+			touchIfSaved(conversation);
+		}
+
 		if ("question" in parsed && parsed.question) {
 			void conversation.submit(parsed.question);
 		}
 
-		let entry: ActiveOverlay | undefined;
-		let settleMounted: (() => void) | undefined;
-		const mounted = new Promise<void>((resolve) => {
-			settleMounted = resolve;
-		});
-
-		void ctx.ui
-			.custom<void>(
-				(tui, theme, keybindings, done) => {
-					const finish = () => {
-						if (entry) detachOverlay(entry);
-						done();
-					};
-					const current: ActiveOverlay = {
-						close: finish,
-						tui,
-						hostFocus: focusedComponent(tui),
-					};
-					entry = current;
-					activeOverlay = current;
-					return new BtwOverlay({
-						tui,
-						theme,
-						keybindings,
-						conversation,
-						size: layout.size,
-						focusShortcut,
-						getModelLabel: () => (activeSessionCtx ?? ctx).model?.id,
-						done: finish,
-						onDispose: () => detachOverlay(current),
-					});
-				},
-				{
-					overlay: true,
-					overlayOptions: overlayOptions(layout),
-					onHandle: (handle) => {
-						if (!entry || activeOverlay !== entry) {
-							handle.hide();
-							settleMounted?.();
-							return;
-						}
-						entry.handle = handle;
-						entry.removeInputListener = attachFocusToggle({ ctx, entry, shortcut: focusShortcut });
-						settleMounted?.();
-					},
-				},
-			)
-			.catch((error) => {
-				if (!shutDown) {
-					ctx.ui.notify(error instanceof Error ? error.message : "Failed to open side chat", "error");
-				}
-			})
-			.finally(() => {
-				if (entry) detachOverlay(entry);
-				settleMounted?.();
-			});
-
-		await mounted;
+		await mountOverlay({ ctx, conversation, project, layout });
 	}
 
 	pi.registerCommand("btw", {
 		description:
-			"Open a read-only side conversation (/btw, /btw <question>, /btw fresh, /btw resume, /btw size, /btw position)",
+			"Open a read-only side conversation (/btw, /btw <question>, fresh, resume, save, history, clear, size, position)",
 		getArgumentCompletions,
 		handler: (args, ctx) => handleCommand(args, ctx, "/btw"),
 	});

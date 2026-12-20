@@ -14,6 +14,15 @@ import {
 	type ModelThinkingLevel,
 } from "@earendil-works/pi-ai";
 import { buildSideRequestContext, replyLimit, type MainContextSnapshot, type SideTurn } from "./context.ts";
+import {
+	deriveConversationTitle,
+	EXPIRY_MS,
+	type ModelRef,
+	type ProjectIdentity,
+	type SavedConversation,
+	type SavedConversationMeta,
+	type SavedSideTurn,
+} from "./history.ts";
 
 const FAILED_QUESTION_PREVIEW = 4096;
 
@@ -87,8 +96,19 @@ function applyEvent({ turn, event }: TurnEvent): void {
 	}
 }
 
+export interface SideConversationOptions {
+	id?: string;
+	snapshot: MainContextSnapshot | null;
+	client: SideModelClient;
+	initialTurns?: readonly SavedSideTurn[];
+	pinnedModel?: ModelRef;
+	sideThinking?: ModelThinkingLevel;
+	savedMeta?: SavedConversationMeta;
+	onPersist?: (conversation: SideConversation) => void;
+}
+
 export class SideConversation {
-	readonly id = randomUUID();
+	readonly id: string;
 	readonly snapshot: MainContextSnapshot | null;
 	draft = "";
 
@@ -97,40 +117,187 @@ export class SideConversation {
 	private readonly listeners = new Set<() => void>();
 	private active: AbortController | undefined;
 	private disposed = false;
+	private _savedMeta: SavedConversationMeta | undefined;
+	private onPersist: ((conversation: SideConversation) => void) | undefined;
 
-	constructor({ snapshot, client }: { snapshot: MainContextSnapshot | null; client: SideModelClient }) {
+	constructor({
+		id,
+		snapshot,
+		client,
+		initialTurns,
+		pinnedModel,
+		sideThinking,
+		savedMeta,
+		onPersist,
+	}: SideConversationOptions) {
+		this.id = id ?? randomUUID();
 		this.snapshot = snapshot;
 		this.client = client;
+		this._savedMeta = savedMeta;
+		this.onPersist = onPersist;
+		if (initialTurns?.length) {
+			for (const savedTurn of initialTurns) {
+				this.history.push({
+					id: savedTurn.id,
+					question: savedTurn.question,
+					answer: savedTurn.answer,
+					thinking: "",
+					status: "complete",
+					timestamp: savedTurn.timestamp,
+					source: { ...savedTurn.source },
+				});
+			}
+		}
+		if (pinnedModel) {
+			this.pinnedRef = { provider: pinnedModel.provider, id: pinnedModel.id };
+			this.pinned = this.availableModels().find(
+				(m) => m.provider === pinnedModel.provider && m.id === pinnedModel.id,
+			);
+		}
+		this.sideThinking = sideThinking;
+	}
+
+	static fromSaved({
+		saved,
+		client,
+		onPersist,
+	}: {
+		saved: SavedConversation;
+		client: SideModelClient;
+		onPersist?: (conversation: SideConversation) => void;
+	}): SideConversation {
+		return new SideConversation({
+			id: saved.id,
+			snapshot: saved.snapshot,
+			client,
+			initialTurns: saved.turns,
+			pinnedModel: saved.pinnedModel,
+			sideThinking: saved.thinkingLevel,
+			savedMeta: {
+				title: saved.title,
+				projectHash: saved.projectHash,
+				createdAt: saved.createdAt,
+				updatedAt: saved.updatedAt,
+				expiresAt: saved.updatedAt + EXPIRY_MS,
+			},
+			onPersist,
+		});
 	}
 
 	get turns(): readonly SideTurn[] {
 		return this.history;
 	}
 
+	get completedTurns(): SavedSideTurn[] {
+		const completed: SavedSideTurn[] = [];
+		for (const turn of this.history) {
+			if (turn.status !== "complete" || !turn.source) continue;
+			completed.push({
+				id: turn.id,
+				question: turn.question,
+				answer: turn.answer,
+				timestamp: turn.timestamp,
+				source: {
+					api: turn.source.api,
+					model: turn.source.model,
+					provider: turn.source.provider,
+					timestamp: turn.source.timestamp,
+				},
+			});
+		}
+		return completed;
+	}
+
+	get hasCompletedTurns(): boolean {
+		return this.history.some((turn) => turn.status === "complete" && !!turn.source);
+	}
+
+	get savedMeta(): SavedConversationMeta | undefined {
+		return this._savedMeta;
+	}
+
+	get isSaved(): boolean {
+		return !!this._savedMeta;
+	}
+
+	markSaved(meta: SavedConversationMeta): void {
+		this._savedMeta = meta;
+		this.notify();
+	}
+
+	markUnsaved(): void {
+		if (!this._savedMeta) return;
+		this._savedMeta = undefined;
+		this.notify();
+	}
+
+	setPersistenceHandler(handler: ((conversation: SideConversation) => void) | undefined): void {
+		this.onPersist = handler;
+	}
+
+	private triggerAutoPersist(): void {
+		if (!this._savedMeta || this.disposed || !this.onPersist) return;
+		try {
+			this.onPersist(this);
+		} catch {
+			// Persistence failures must not disrupt an active or completed turn.
+		}
+	}
+
 	private pinned?: Model<Api>;
+	private pinnedRef?: ModelRef;
 	private sideThinking?: ModelThinkingLevel;
+
+	private currentModel(): Model<Api> | undefined {
+		if (!this.pinnedRef) return this.client.getModel();
+		const found = this.availableModels().find(
+			(m) => m.provider === this.pinnedRef!.provider && m.id === this.pinnedRef!.id,
+		);
+		if (found) this.pinned = found;
+		return found ?? this.pinned;
+	}
 
 	private effectiveThinking(model: Model<Api>): ModelThinkingLevel {
 		return clampThinkingLevel(model, this.sideThinking ?? this.client.getThinkingLevel() ?? "off");
 	}
 
 	get thinkingLevel(): ModelThinkingLevel | undefined {
-		const model = this.pinned ?? this.client.getModel();
+		const model = this.currentModel();
 		return model?.reasoning ? this.effectiveThinking(model) : undefined;
 	}
 
+	get sideThinkingLevel(): ModelThinkingLevel | undefined {
+		return this.sideThinking;
+	}
+
 	cycleThinking(): boolean {
-		const model = this.pinned ?? this.client.getModel();
+		const model = this.currentModel();
 		if (!model?.reasoning) return false;
 		const levels = getSupportedThinkingLevels(model);
 		if (levels.length < 2) return false;
 		const index = levels.indexOf(this.effectiveThinking(model));
 		this.sideThinking = levels[(index + 1) % levels.length];
+		this.triggerAutoPersist();
 		return true;
 	}
 
 	get pinnedLabel(): string | undefined {
-		return this.pinned && `${this.pinned.provider}/${this.pinned.id}`;
+		return this.pinnedRef && `${this.pinnedRef.provider}/${this.pinnedRef.id}`;
+	}
+
+	get pinnedModel(): ModelRef | undefined {
+		return this.pinnedRef ? { provider: this.pinnedRef.provider, id: this.pinnedRef.id } : undefined;
+	}
+
+	get lastModelLabel(): string | undefined {
+		if (this.pinnedRef) return this.pinnedRef.id;
+		for (let i = this.history.length - 1; i >= 0; i--) {
+			const turn = this.history[i]!;
+			if (turn.status === "complete" && turn.source?.model) {
+				return turn.source.model;
+			}
+		}
+		return this.client.getModel()?.id;
 	}
 
 	availableModels(): Model<Api>[] {
@@ -139,7 +306,9 @@ export class SideConversation {
 
 	selectModel(model?: Model<Api>): void {
 		this.pinned = model;
+		this.pinnedRef = model ? { provider: model.provider, id: model.id } : undefined;
 		this.sideThinking = undefined;
+		this.triggerAutoPersist();
 	}
 
 	private cycleChoices(): readonly ScopedModel[] {
@@ -153,23 +322,60 @@ export class SideConversation {
 	cycleModel(direction: 1 | -1): boolean {
 		const choices = this.cycleChoices();
 		if (!choices.length) return false;
-		const current = this.pinned ?? this.client.getModel();
+		const current = this.currentModel();
 		const index = choices.findIndex(
 			({ model }) => model.provider === current?.provider && model.id === current.id,
 		);
 		const start = index < 0 && direction < 0 ? 0 : index;
 		const next = choices[(start + direction + choices.length) % choices.length]!;
-		this.selectModel(next.model);
+		this.pinned = next.model;
+		this.pinnedRef = { provider: next.model.provider, id: next.model.id };
 		this.sideThinking = next.thinkingLevel;
+		this.triggerAutoPersist();
 		return true;
 	}
 
 	private resolveModel(): Model<Api> | undefined {
-		const pinned = this.pinned;
-		if (!pinned) return this.client.getModel();
-		const selected = this.availableModels().find((m) => m.provider === pinned.provider && m.id === pinned.id);
+		const pinnedRef = this.pinnedRef;
+		if (!pinnedRef) return this.client.getModel();
+		const selected = this.availableModels().find(
+			(m) => m.provider === pinnedRef.provider && m.id === pinnedRef.id,
+		);
 		if (!selected) throw new Error("Side model unavailable. Choose another with /model.");
+		this.pinned = selected;
 		return selected;
+	}
+
+	toSavedConversation({
+		project,
+		customTitle,
+		now = Date.now(),
+	}: {
+		project: ProjectIdentity;
+		customTitle?: string;
+		now?: number;
+	}): SavedConversation {
+		const turns = this.completedTurns;
+		const existingTitle = this._savedMeta?.title;
+		const title =
+			customTitle !== undefined && customTitle.trim()
+				? deriveConversationTitle({ turns, customTitle })
+				: existingTitle || deriveConversationTitle({ turns });
+		return {
+			version: 1,
+			id: this.id,
+			title,
+			projectHash: project.hash,
+			projectRoot: project.root,
+			projectName: project.name,
+			createdAt: this._savedMeta?.createdAt ?? now,
+			updatedAt: now,
+			snapshot: this.snapshot,
+			turns,
+			...(this.pinnedRef ? { pinnedModel: { provider: this.pinnedRef.provider, id: this.pinnedRef.id } } : {}),
+			...(this.sideThinking ? { thinkingLevel: this.sideThinking } : {}),
+			...(this.lastModelLabel ? { modelLabel: this.lastModelLabel } : {}),
+		};
 	}
 
 	get isStreaming(): boolean {
@@ -222,8 +428,9 @@ export class SideConversation {
 	async submit(rawQuestion: string): Promise<SideTurn | undefined> {
 		const question = rawQuestion.trim();
 		if (!question || this.disposed || this.active) return undefined;
+		const nextId = this.history.reduce((max, item) => Math.max(max, item.id), 0) + 1;
 		const turn: SideTurn = {
-			id: this.history.length + 1,
+			id: nextId,
 			question,
 			answer: "",
 			thinking: "",
@@ -236,6 +443,9 @@ export class SideConversation {
 		try {
 			this.notify();
 			await this.streamTurn({ turn, signal: controller.signal });
+			if (!controller.signal.aborted && turn.status === "complete") {
+				this.triggerAutoPersist();
+			}
 		} catch (error) {
 			if (!controller.signal.aborted) {
 				turn.status = "error";
@@ -267,6 +477,7 @@ export class SideConversation {
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
+		this.onPersist = undefined;
 		this.listeners.clear();
 		this.cancelActiveRequest();
 		cleanupSessionResources(this.id);

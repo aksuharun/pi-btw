@@ -1,6 +1,6 @@
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -44,6 +44,18 @@ import { positions, parsePosition, parseSize, presets } from "../src/layout.ts";
 import { getBtwCompletions, parseBtwCommand } from "../src/command.ts";
 import { buildSideRequestContext, snapshotMainContext, type MainContextSnapshot } from "../src/context.ts";
 import { SideConversation, type SideModelClient } from "../src/conversation.ts";
+import {
+	EXPIRY_MS,
+	formatRelativeTime,
+	formatTimeRemaining,
+	GLOBAL_SAVED_LIMIT,
+	PROJECT_SAVED_LIMIT,
+	resolveProjectIdentity,
+	SideHistoryStore,
+	type SavedConversation,
+	type SavedConversationSummary,
+} from "../src/history.ts";
+import { HistoryPickerOverlay, type HistoryPickerResult } from "../src/history-picker.ts";
 import { BtwOverlay, resolveMaxOverlayHeight } from "../src/overlay.ts";
 import { getFocusShortcut, matchFocusShortcut } from "../src/shortcuts.ts";
 
@@ -335,23 +347,37 @@ test("project context failure is not silently ignored", () => {
 	);
 });
 
-test("parseBtwCommand handles empty, resume, and questions", () => {
+test("parseBtwCommand handles empty, resume, save, history, clear, and questions", () => {
 	assert.deepEqual(parseBtwCommand(""), { action: "new" });
 	assert.deepEqual(parseBtwCommand("   \t  "), { action: "new" });
 	assert.deepEqual(parseBtwCommand("resume"), { action: "resume" });
 	assert.deepEqual(parseBtwCommand("  resume  "), { action: "resume" });
+	assert.deepEqual(parseBtwCommand("save"), { action: "save" });
+	assert.deepEqual(parseBtwCommand("save Auth notes"), { action: "save", title: "Auth notes" });
+	assert.deepEqual(parseBtwCommand("history"), { action: "history" });
+	assert.deepEqual(parseBtwCommand("clear"), { action: "clear", scope: "current" });
+	assert.deepEqual(parseBtwCommand("clear all"), { action: "clear", scope: "all" });
+	assert.deepEqual(parseBtwCommand("clear   all"), { action: "clear", scope: "all" });
 	assert.deepEqual(parseBtwCommand("Why are we using JWT?"), {
 		action: "new",
 		question: "Why are we using JWT?",
 	});
-	// Questions that start with the word "resume" are still questions, not subcommand invocations.
+	// Questions that start with subcommand words are still questions, not subcommand invocations.
 	assert.deepEqual(parseBtwCommand("resume why did the build fail?"), {
 		action: "new",
 		question: "resume why did the build fail?",
 	});
+	assert.deepEqual(parseBtwCommand("history of this module?"), {
+		action: "new",
+		question: "history of this module?",
+	});
+	assert.deepEqual(parseBtwCommand("clear the cache and explain"), {
+		action: "new",
+		question: "clear the cache and explain",
+	});
 });
 
-test("getBtwCompletions suggests resume only for single-token prefixes", () => {
+test("getBtwCompletions suggests subcommands and clear all", () => {
 	const withPrev = getBtwCompletions({ argumentPrefix: "re", hasPrevious: true });
 	assert.equal(withPrev?.length, 1);
 	assert.equal(withPrev?.[0]?.value, "resume");
@@ -360,7 +386,24 @@ test("getBtwCompletions suggests resume only for single-token prefixes", () => {
 	const withoutPrev = getBtwCompletions({ argumentPrefix: "", hasPrevious: false });
 	assert.deepEqual(
 		withoutPrev?.map((c) => c.value),
-		["resume", "fresh", "size", "position"],
+		["resume", "fresh", "save", "history", "clear", "size", "position"],
+	);
+	assert.deepEqual(
+		getBtwCompletions({ argumentPrefix: "clear ", hasPrevious: false })?.map((c) => c.value),
+		["clear all"],
+	);
+	assert.deepEqual(
+		getBtwCompletions({ argumentPrefix: "clear a", hasPrevious: false })?.map((c) => c.value),
+		["clear all"],
+	);
+	assert.equal(getBtwCompletions({ argumentPrefix: "clear z", hasPrevious: false }), null);
+	assert.deepEqual(
+		getBtwCompletions({ argumentPrefix: "sa", hasPrevious: true })?.map((c) => c.value),
+		["save"],
+	);
+	assert.deepEqual(
+		getBtwCompletions({ argumentPrefix: "hi", hasPrevious: true })?.map((c) => c.value),
+		["history"],
 	);
 	assert.deepEqual(
 		getBtwCompletions({ argumentPrefix: "size m", hasPrevious: false })?.map((c) => c.value),
@@ -925,16 +968,22 @@ async function startPiSession({
 	providerHandler,
 	mode = "tui",
 	credential = () => "mock-key",
+	cwd,
+	onSelect,
 }: {
 	t: TestContext;
 	providerHandler: (call: RecordedProviderCall) => ReturnType<typeof createAssistantMessageEventStream>;
 	mode?: "tui" | "rpc";
 	credential?: () => string;
+	cwd?: string;
+	onSelect?: (title: string, options: string[]) => string | undefined | Promise<string | undefined>;
 }) {
 	const sessionDir = mkdtempSync(join(tempDir, "session-"));
 	t.after(() => rmSync(sessionDir, { recursive: true, force: true }));
+	const workingDir = cwd ?? sessionDir;
 
 	const calls: RecordedProviderCall[] = [];
+	const selectPrompts: Array<{ title: string; options: string[] }> = [];
 	const testModel = makeModel({ id: "btw-mock", provider: "mock-btw" });
 
 	const recordCall: Provider["stream"] = (model, context, options) => {
@@ -978,7 +1027,7 @@ async function startPiSession({
 	};
 
 	const resourceLoader = new DefaultResourceLoader({
-		cwd: sessionDir,
+		cwd: workingDir,
 		agentDir: join(sessionDir, "agent"),
 		noExtensions: true,
 		additionalExtensionPaths: [resolve("index.ts")],
@@ -989,10 +1038,10 @@ async function startPiSession({
 	await resourceLoader.reload();
 
 	const { session } = await createAgentSession({
-		cwd: sessionDir,
+		cwd: workingDir,
 		agentDir: join(sessionDir, "agent"),
 		resourceLoader,
-		sessionManager: SessionManager.inMemory(sessionDir),
+		sessionManager: SessionManager.inMemory(workingDir),
 	});
 
 	t.after(async () => {
@@ -1061,6 +1110,10 @@ async function startPiSession({
 	const uiContext: Partial<ExtensionUIContext> = {
 		notify: (message, type) => {
 			notifications.push({ message, type });
+		},
+		select: async (title, options) => {
+			selectPrompts.push({ title, options: [...options] });
+			return await onSelect?.(title, options);
 		},
 		onTerminalInput: (handler) => {
 			terminalInputListeners.add(handler);
@@ -1134,6 +1187,7 @@ async function startPiSession({
 		session,
 		calls,
 		notifications,
+		selectPrompts,
 		mainEditor,
 		mainEditorInputs,
 		sendTerminalInput,
@@ -2301,3 +2355,779 @@ test("/side alias shares completions, conversation state, layout, focus, and non
 	assert.match(rpcSession.notifications[0]?.message ?? "", /Side chat \(\/side\) requires interactive TUI mode/);
 });
 
+// ============================================================================
+// 8. Opt-in persistent side chats (limits, 48h expiration, history, clear)
+// ============================================================================
+
+test("resolveProjectIdentity uses git root (dir or worktree file) and falls back to cwd", () => {
+	const base = mkdtempSync(join(tempDir, "proj-id-"));
+	const gitRepo = join(base, "repo");
+	const nested = join(gitRepo, "packages", "api");
+	mkdirSync(join(gitRepo, ".git"), { recursive: true });
+	mkdirSync(nested, { recursive: true });
+
+	const worktree = join(base, "wt");
+	const wtSub = join(worktree, "src");
+	mkdirSync(wtSub, { recursive: true });
+	writeFileSync(join(worktree, ".git"), "gitdir: ../repo/.git/worktrees/wt\n");
+
+	const plainA = join(base, "plain-a");
+	const plainB = join(base, "plain-b");
+	mkdirSync(plainA, { recursive: true });
+	mkdirSync(plainB, { recursive: true });
+
+	const rootId = resolveProjectIdentity(gitRepo);
+	const nestedId = resolveProjectIdentity(nested);
+	assert.equal(rootId.hash, nestedId.hash);
+	assert.equal(rootId.root, nestedId.root);
+	assert.equal(rootId.name, "repo");
+
+	const wtId = resolveProjectIdentity(wtSub);
+	assert.equal(wtId.name, "wt");
+	assert.notEqual(wtId.hash, rootId.hash);
+
+	const plainAId = resolveProjectIdentity(plainA);
+	const plainBId = resolveProjectIdentity(plainB);
+	assert.notEqual(plainAId.hash, plainBId.hash);
+	assert.equal(plainAId.name, "plain-a");
+});
+
+test("time formatters cover relative ages and 48h expiry countdowns", () => {
+	const now = 1_700_000_000_000;
+	assert.equal(formatRelativeTime(now - 10_000, now), "just now");
+	assert.equal(formatRelativeTime(now - 5 * 60_000, now), "5m ago");
+	assert.equal(formatRelativeTime(now - 3 * 3_600_000, now), "3h ago");
+	assert.equal(formatRelativeTime(now - 2 * 86_400_000, now), "2d ago");
+
+	assert.equal(formatTimeRemaining(now + 30_000, now), "<1m");
+	assert.equal(formatTimeRemaining(now + 45 * 60_000, now), "45m");
+	assert.equal(formatTimeRemaining(now + 47 * 3_600_000 + 30 * 60_000, now), "47h");
+	assert.equal(formatTimeRemaining(now + EXPIRY_MS, now), "48h");
+});
+
+test("SideHistoryStore enforces 3/project and 10/global limits, 48h expiry, touch, permissions, and strips thinking", () => {
+	const rootDir = mkdtempSync(join(tempDir, "history-store-"));
+	let now = 1_700_000_000_000;
+	const store = new SideHistoryStore({ rootDir, now: () => now });
+
+	const makeSaved = (projectHash: string, projectName: string, id: string, title: string): SavedConversation => ({
+		version: 1,
+		id,
+		title,
+		projectHash,
+		projectRoot: `/work/${projectName}`,
+		projectName,
+		createdAt: now,
+		updatedAt: now,
+		snapshot: blankSnapshot,
+		turns: [
+			{
+				id: 1,
+				question: title,
+				answer: `Answer for ${title}`,
+				timestamp: now,
+				source: { api: "openai-responses", model: "btw-mock", provider: "mock-btw", timestamp: now },
+			},
+		],
+		modelLabel: "btw-mock",
+	});
+
+	const hashA = "aaaaaaaaaaaaaaaa";
+	const hashB = "bbbbbbbbbbbbbbbb";
+	const hashC = "cccccccccccccccc";
+	const hashD = "dddddddddddddddd";
+	const hashE = "eeeeeeeeeeeeeeee";
+
+	// Save 3 in project A.
+	for (let i = 1; i <= PROJECT_SAVED_LIMIT; i++) {
+		now += 1000;
+		assert.equal(store.checkSaveLimit(hashA, `a-${i}`).status, "ok");
+		store.save(makeSaved(hashA, "proj-a", `a-${i}`, `Topic A${i}`));
+	}
+
+	// Verify file permissions (0600) and no thinking property on disk.
+	const samplePath = join(rootDir, hashA, "a-1.json");
+	assert.equal(statSync(samplePath).mode & 0o777, 0o600);
+	assert.doesNotMatch(readFileSync(samplePath, "utf8"), /"thinking"/);
+
+	// Updating an existing saved conversation bypasses the project limit.
+	assert.equal(store.checkSaveLimit(hashA, "a-2").status, "update");
+
+	// A 4th conversation in project A hits the project limit (3).
+	const projectLimit = store.checkSaveLimit(hashA, "a-4");
+	assert.equal(projectLimit.status, "project_limit");
+	if (projectLimit.status === "project_limit") {
+		assert.equal(projectLimit.limit, 3);
+		assert.deepEqual(
+			projectLimit.candidates.map((c) => c.id),
+			["a-3", "a-2", "a-1"],
+		);
+	}
+
+	// Fill up to 10 globally across projects B, C, D.
+	for (const [hash, name, count] of [
+		[hashB, "proj-b", 3],
+		[hashC, "proj-c", 3],
+		[hashD, "proj-d", 1],
+	] as const) {
+		for (let i = 1; i <= count; i++) {
+			now += 1000;
+			assert.equal(store.checkSaveLimit(hash, `${name}-${i}`).status, "ok");
+			store.save(makeSaved(hash, name, `${name}-${i}`, `${name} #${i}`));
+		}
+	}
+	assert.equal(store.listAll().length, GLOBAL_SAVED_LIMIT);
+
+	// Project E (0 saved locally) hits the global limit (10).
+	const globalLimit = store.checkSaveLimit(hashE, "e-1");
+	assert.equal(globalLimit.status, "global_limit");
+	if (globalLimit.status === "global_limit") {
+		assert.equal(globalLimit.limit, 10);
+		assert.equal(globalLimit.candidates.length, 10);
+	}
+
+	// Touching a-1 refreshes its updatedAt; advancing 48h expires the untouched ones while keeping a-1 alive!
+	now += 2 * 3_600_000; // +2h
+	const touched = store.touch(hashA, "a-1");
+	assert.ok(touched);
+	assert.equal(touched.updatedAt, now);
+
+	// Write a corrupted JSON file to make sure scanning ignores it safely.
+	writeFileSync(join(rootDir, hashA, "corrupt.json"), "{not-valid-json");
+
+	// Advance 47h (total 49h for untouched chats -> expired; 47h for a-1 -> still valid!).
+	now += 47 * 3_600_000;
+	const remaining = store.listAll();
+	assert.deepEqual(
+		remaining.map((c) => c.id),
+		["a-1"],
+	);
+	// Empty project directories were cleaned up automatically.
+	assert.equal(existsSync(join(rootDir, hashB)), false);
+	assert.equal(existsSync(join(rootDir, hashC)), false);
+	assert.equal(existsSync(join(rootDir, hashD)), false);
+
+	// Advancing another 2h expires a-1 as well.
+	now += 2 * 3_600_000;
+	assert.equal(store.load(hashA, "a-1"), null);
+	assert.equal(store.listAll().length, 0);
+});
+
+test("BtwOverlay header displays Ephemeral/Saved status and handles inline /save + ReplacePicker", async () => {
+	const model = makeModel({ id: "btw-mock" });
+	let now = 1_700_000_000_000;
+	const conv = new SideConversation({
+		snapshot: blankSnapshot,
+		client: {
+			getModel: () => model,
+			getThinkingLevel: () => undefined,
+			streamSimple: () => {
+				const s = createAssistantMessageEventStream();
+				s.push({ type: "done", reason: "stop", message: makeAssistantMessage({ text: "Saved reply" }) });
+				s.end();
+				return s;
+			},
+		},
+	});
+
+	let saveAttempts = 0;
+	let replacedId: string | undefined;
+	const candidate: SavedConversationSummary = {
+		id: "old-1",
+		title: "Old chat",
+		projectHash: "aaaaaaaaaaaaaaaa",
+		projectRoot: "/repo",
+		projectName: "repo",
+		createdAt: now - 3_600_000,
+		updatedAt: now - 3_600_000,
+		expiresAt: now - 3_600_000 + EXPIRY_MS,
+		turnCount: 2,
+		messageCount: 4,
+		fresh: false,
+		modelLabel: "btw-mock",
+	};
+
+	const { tui } = createMockTui({ columns: 80, rows: 24 });
+	const overlay = new BtwOverlay({
+		tui,
+		theme: createMockTheme(),
+		keybindings: createMockKeybindings(),
+		conversation: conv,
+		getModelLabel: () => model.id,
+		done: () => {},
+		now: () => now,
+		onSave: (customTitle) => {
+			saveAttempts++;
+			if (!conv.hasCompletedTurns) {
+				return { status: "error", message: "Ask at least one question before saving this side chat." };
+			}
+			if (saveAttempts === 2) {
+				return {
+					status: "limit_reached",
+					scope: "project",
+					limit: 3,
+					candidates: [candidate],
+					replace: (target) => {
+						replacedId = target.id;
+						const title = customTitle ?? "Auto title";
+						conv.markSaved({
+							title,
+							projectHash: candidate.projectHash,
+							createdAt: now,
+							updatedAt: now,
+							expiresAt: now + EXPIRY_MS,
+						});
+						return { status: "saved", title, replacedTitle: target.title };
+					},
+				};
+			}
+			const title = customTitle ?? "Auto title";
+			conv.markSaved({
+				title,
+				projectHash: candidate.projectHash,
+				createdAt: now,
+				updatedAt: now,
+				expiresAt: now + EXPIRY_MS,
+			});
+			return { status: "saved", title };
+		},
+	});
+	overlay.focused = true;
+
+	// Default header shows Ephemeral.
+	assert.match(stripTerminalSequences(overlay.render(76)[0]!), /Ephemeral/);
+
+	// /save before any completed turn warns without saving.
+	for (const ch of "/save\r") overlay.handleInput(ch);
+	assert.equal(conv.isSaved, false);
+	assert.match(stripTerminalSequences(overlay.render(76).join("\n")), /Ask at least one question/);
+
+	// Complete a turn, then trigger /save -> hits project limit -> shows ReplacePicker.
+	await conv.submit("How does caching work?");
+	for (const ch of "/save Cache notes\r") overlay.handleInput(ch);
+	const pickerView = overlay.render(76).map(stripTerminalSequences).join("\n");
+	assert.match(pickerView, /Project limit \(3\/3\)/);
+	assert.match(pickerView, /Old chat/);
+
+	// Esc cancels replacement and leaves conversation ephemeral.
+	overlay.handleInput("\x1b");
+	assert.equal(conv.isSaved, false);
+	assert.match(stripTerminalSequences(overlay.render(76)[0]!), /Ephemeral/);
+	assert.match(stripTerminalSequences(overlay.render(76).join("\n")), /Save cancelled/);
+
+	// Retry /save and confirm replacement with Enter (on saveAttempts=3 here let's test direct save; also test replace!).
+	saveAttempts = 1; // next call is saveAttempts === 2 (limit_reached)
+	for (const ch of "/save Cache notes\r") overlay.handleInput(ch);
+	overlay.handleInput("\r");
+	assert.equal(replacedId, "old-1");
+	assert.equal(conv.isSaved, true);
+
+	// Advance 1 hour and verify header shows Saved · Expires in 47h across standard widths without overflowing.
+	now += 3_600_000;
+	for (const width of [100, 80, 70, 60, 20]) {
+		const lines = overlay.render(width);
+		for (const line of lines) {
+			assert.ok(visibleWidth(line) <= width, `line exceeded width ${width}`);
+		}
+	}
+	const savedHeader = stripTerminalSequences(overlay.render(76)[0]!);
+	assert.match(savedHeader, /Saved/);
+	assert.match(savedHeader, /Expires in 47h/);
+
+	overlay.dispose();
+	conv.dispose();
+});
+
+test("HistoryPickerOverlay navigates, sanitizes titles, deletes with Delete and Backspace, and resumes", () => {
+	const now = 1_700_000_000_000;
+	const items: SavedConversationSummary[] = [
+		{
+			id: "c1",
+			title: "Why PostgreSQL?\x1b]52;c;YWJj\x07",
+			projectHash: "aaaaaaaaaaaaaaaa",
+			projectRoot: "/repo",
+			projectName: "repo",
+			createdAt: now - 5 * 60_000,
+			updatedAt: now - 5 * 60_000,
+			expiresAt: now - 5 * 60_000 + EXPIRY_MS,
+			turnCount: 3,
+			messageCount: 6,
+			fresh: false,
+			modelLabel: "sonnet",
+		},
+		{
+			id: "c2",
+			title: "Fresh brainstorm",
+			projectHash: "aaaaaaaaaaaaaaaa",
+			projectRoot: "/repo",
+			projectName: "repo",
+			createdAt: now - 3 * 3_600_000,
+			updatedAt: now - 3 * 3_600_000,
+			expiresAt: now - 3 * 3_600_000 + EXPIRY_MS,
+			turnCount: 2,
+			messageCount: 4,
+			fresh: true,
+			modelLabel: "gpt",
+		},
+	];
+
+	const deleted: string[] = [];
+	const results: HistoryPickerResult[] = [];
+	const { tui } = createMockTui({ columns: 70, rows: 24 });
+	const picker = new HistoryPickerOverlay({
+		tui,
+		theme: createMockTheme(),
+		items,
+		now: () => now,
+		onDelete: (item) => {
+			deleted.push(item.id);
+			return true;
+		},
+		done: (res) => {
+			results.push(res);
+		},
+	});
+	picker.focused = true;
+
+	const rawLines = picker.render(70);
+	for (const line of rawLines) {
+		assert.ok(visibleWidth(line) <= 70);
+		assert.doesNotMatch(line, /\x1b\]52|\x07/);
+	}
+	const plain = rawLines.map(stripTerminalSequences).join("\n");
+	assert.match(plain, /Side conversations/);
+	assert.match(plain, /Why PostgreSQL\?/);
+	assert.match(plain, /5m ago/);
+	assert.match(plain, /6 messages · sonnet/);
+	assert.match(plain, /Fresh brainstorm/);
+	assert.match(plain, /4 messages · gpt · fresh/);
+
+	// Move down, delete c2 with Backspace (macOS Delete key), then press Enter to resume c1.
+	picker.handleInput("\x1b[B"); // Down
+	picker.handleInput("\x7f"); // Backspace
+	assert.deepEqual(deleted, ["c2"]);
+	assert.equal(results.length, 0);
+	assert.doesNotMatch(picker.render(70).map(stripTerminalSequences).join("\n"), /Fresh brainstorm/);
+
+	picker.handleInput("\r"); // Enter
+	const finalResult = results[0];
+	assert.equal(finalResult?.action, "resume");
+	if (finalResult?.action === "resume") {
+		assert.equal(finalResult.item.id, "c1");
+	}
+});
+
+test("end-to-end: ephemeral default, /btw save, auto-persist without thinking, cross-restart /btw history restore", async (t) => {
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const agentDir = mkdtempSync(join(tempDir, "persist-agent-"));
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	t.after(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	});
+
+	const repoRoot = mkdtempSync(join(tempDir, "persist-repo-"));
+	const nestedDir = join(repoRoot, "packages", "web");
+	mkdirSync(join(repoRoot, ".git"), { recursive: true });
+	mkdirSync(nestedDir, { recursive: true });
+
+	let failNextSide = false;
+	let sideCount = 0;
+	const makeProviderHandler =
+		() =>
+		(call: RecordedProviderCall) => {
+			const stream = createAssistantMessageEventStream();
+			const isSide = call.options?.disableContinuation === true;
+			if (!isSide) {
+				const msg = makeAssistantMessage({ text: "Main architecture reply", provider: "mock-btw", model: "btw-mock" });
+				queueMicrotask(() => {
+					stream.push({ type: "done", reason: "stop", message: msg });
+					stream.end();
+				});
+				return stream;
+			}
+			if (failNextSide) {
+				failNextSide = false;
+				queueMicrotask(() => {
+					stream.push({
+						type: "error",
+						reason: "error",
+						error: makeAssistantMessage({ text: "", stopReason: "error", errorMessage: "Transient error" }),
+					});
+					stream.end();
+				});
+				return stream;
+			}
+			const text = `Persistent answer #${++sideCount}`;
+			const partial = makeAssistantMessage({ text: "", provider: call.model.provider, model: call.model.id });
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial });
+				stream.push({ type: "thinking_start", contentIndex: 0, partial });
+				stream.push({ type: "thinking_delta", contentIndex: 0, delta: "SECRET_INTERNAL_THOUGHT", partial });
+				stream.push({ type: "thinking_end", contentIndex: 0, content: "SECRET_INTERNAL_THOUGHT", partial });
+				partial.content = [{ type: "text", text }];
+				stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial });
+				stream.push({
+					type: "done",
+					reason: "stop",
+					message: makeAssistantMessage({ text, provider: call.model.provider, model: call.model.id }),
+				});
+				stream.end();
+			});
+			return stream;
+		};
+
+	// Session 1 at repo root.
+	const s1 = await startPiSession({ t, cwd: repoRoot, providerHandler: makeProviderHandler() });
+	await s1.session.prompt("Main session uses Drizzle ORM.");
+
+	// New /btw conversation is ephemeral by default; nothing is saved on disk.
+	await s1.session.prompt("/btw Why Drizzle?");
+	await waitFor(() => !!s1.getActiveOverlay()?.component.render(76).join("\n").includes("Persistent answer #1"));
+	const store = new SideHistoryStore();
+	const project = resolveProjectIdentity(repoRoot);
+	assert.equal(store.listProject(project.hash).length, 0);
+	assert.match(stripTerminalSequences(s1.getActiveOverlay()!.component.render(76)[0]!), /Ephemeral/);
+
+	// Pin model to `small` and cycle reasoning, then save inside the overlay with custom title.
+	for (const ch of "/model\rsmall\r") s1.getActiveOverlay()!.component.handleInput?.(ch);
+	s1.getActiveOverlay()!.component.handleInput?.("\x1b[Z"); // Shift+Tab reasoning
+	for (const ch of "/save Drizzle notes\r") s1.getActiveOverlay()!.component.handleInput?.(ch);
+	assert.equal(store.listProject(project.hash).length, 1);
+	assert.equal(store.listProject(project.hash)[0]!.title, "Drizzle notes");
+	assert.match(stripTerminalSequences(s1.getActiveOverlay()!.component.render(76)[0]!), /Saved · Expires in/);
+
+	// Trigger a failed turn (must NOT be saved) followed by a successful follow-up (MUST auto-persist!).
+	failNextSide = true;
+	for (const ch of "Will fail\r") s1.getActiveOverlay()!.component.handleInput?.(ch);
+	await waitFor(() => !!s1.getActiveOverlay()?.component.render(76).join("\n").includes("Transient error"));
+	for (const ch of "What about migrations?\r") s1.getActiveOverlay()!.component.handleInput?.(ch);
+	await waitFor(() => !!s1.getActiveOverlay()?.component.render(76).join("\n").includes("Persistent answer #2"));
+
+	const savedId = store.listProject(project.hash)[0]!.id;
+	const rawOnDisk = readFileSync(join(store.historyDir, project.hash, `${savedId}.json`), "utf8");
+	assert.doesNotMatch(rawOnDisk, /SECRET_INTERNAL_THOUGHT/);
+	assert.doesNotMatch(rawOnDisk, /Will fail/);
+	assert.doesNotMatch(rawOnDisk, /Transient error/);
+	assert.match(rawOnDisk, /What about migrations\?/);
+	assert.match(rawOnDisk, /Persistent answer #2/);
+	s1.sendTerminalInput("\x1b");
+
+	// Also save a context-free (/btw fresh) chat.
+	await s1.session.prompt("/btw fresh Pure algorithm question");
+	await waitFor(() => !!s1.getActiveOverlay()?.component.render(76).join("\n").includes("Persistent answer #3"));
+	s1.sendTerminalInput("\x1b");
+	await s1.session.prompt("/btw save Fresh algo");
+	assert.equal(store.listProject(project.hash).length, 2);
+
+	// Simulate restart: brand-new Pi session in a NESTED subdirectory of the same git repo!
+	const s2 = await startPiSession({ t, cwd: nestedDir, providerHandler: makeProviderHandler() });
+
+	// /btw history shows both saved conversations from repo root.
+	const historyRun = s2.session.prompt("/btw history");
+	await waitFor(() => !!s2.getActiveOverlay());
+	const pickerScreen = s2.getActiveOverlay()!.component.render(76).map(stripTerminalSequences).join("\n");
+	assert.match(pickerScreen, /Fresh algo/);
+	assert.match(pickerScreen, /Drizzle notes/);
+
+	// Select the 2nd item ("Drizzle notes") and resume it.
+	s2.getActiveOverlay()!.component.handleInput?.("\x1b[B"); // Down -> Drizzle notes
+	s2.getActiveOverlay()!.component.handleInput?.("\r"); // Enter -> resume
+	await historyRun;
+	await waitFor(() => !!s2.getActiveOverlay()?.component.render(76).join("\n").includes("Persistent answer #2"));
+
+	const restoredView = s2.getActiveOverlay()!.component.render(76).map(stripTerminalSequences).join("\n");
+	assert.match(restoredView, /Saved/);
+	assert.match(restoredView, /mock-btw\/small · minimal/);
+	assert.match(restoredView, /What about migrations\?/);
+	assert.match(restoredView, /Persistent answer #2/);
+	// Scroll to top to confirm earlier restored turn is intact too.
+	s2.getActiveOverlay()!.component.handleInput?.("\x1b[5~");
+	const restoredTop = s2.getActiveOverlay()!.component.render(76).map(stripTerminalSequences).join("\n");
+	assert.match(restoredTop, /Why Drizzle\?/);
+	assert.match(restoredTop, /Persistent answer #1/);
+
+	// Follow-up in restored chat preserves original main context snapshot & pinned model, and auto-persists!
+	for (const ch of "Follow-up after restart\r") s2.getActiveOverlay()!.component.handleInput?.(ch);
+	await waitFor(() => !!s2.getActiveOverlay()?.component.render(76).join("\n").includes("Persistent answer #4"));
+	assert.equal(s2.calls[0]?.model.id, "small");
+	assert.match(s2.calls[0]!.reference, /Main session uses Drizzle ORM\./);
+	assert.deepEqual(s2.calls[0]!.userTexts, ["Why Drizzle?", "What about migrations?", "Follow-up after restart"]);
+	assert.equal(store.load(project.hash, savedId)?.turns.length, 3);
+	s2.sendTerminalInput("\x1b");
+
+	// Resuming the saved /btw fresh chat via /side history stays context-free!
+	const freshHistRun = s2.session.prompt("/side history");
+	await waitFor(() => !!s2.getActiveOverlay());
+	// "Drizzle notes" was just updated so it is index 0; move down to "Fresh algo" at index 1.
+	s2.getActiveOverlay()!.component.handleInput?.("\x1b[B");
+	s2.getActiveOverlay()!.component.handleInput?.("\r");
+	await freshHistRun;
+	await waitFor(() => !!s2.getActiveOverlay()?.component.render(76).join("\n").includes("Persistent answer #3"));
+	for (const ch of "Still fresh?\r") s2.getActiveOverlay()!.component.handleInput?.(ch);
+	await waitFor(() => !!s2.getActiveOverlay()?.component.render(76).join("\n").includes("Persistent answer #5"));
+	assert.equal(s2.calls[1]!.reference, "");
+	s2.sendTerminalInput("\x1b");
+});
+
+test("end-to-end: 3/project and 10/global limits prompt to replace without silent eviction", async (t) => {
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const agentDir = mkdtempSync(join(tempDir, "limits-agent-"));
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	t.after(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	});
+
+	const projA = mkdtempSync(join(tempDir, "limit-proj-a-"));
+	const projB = mkdtempSync(join(tempDir, "limit-proj-b-"));
+	const projC = mkdtempSync(join(tempDir, "limit-proj-c-"));
+	const projD = mkdtempSync(join(tempDir, "limit-proj-d-"));
+	const projE = mkdtempSync(join(tempDir, "limit-proj-e-"));
+
+	let selectChoice: ((options: string[]) => string | undefined) = () => undefined;
+	const providerHandler = () => {
+		const stream = createAssistantMessageEventStream();
+		const msg = makeAssistantMessage({ text: "ok", provider: "mock-btw", model: "btw-mock" });
+		queueMicrotask(() => {
+			stream.push({ type: "done", reason: "stop", message: msg });
+			stream.end();
+		});
+		return stream;
+	};
+
+	const sA = await startPiSession({
+		t,
+		cwd: projA,
+		providerHandler,
+		onSelect: (_title, options) => selectChoice(options),
+	});
+
+	const saveNewInSession = async (s: typeof sA, question: string, title: string) => {
+		await s.session.prompt(`/btw ${question}`);
+		await waitFor(() => !!s.getActiveOverlay()?.component.render(76).join("\n").includes("ok"));
+		s.sendTerminalInput("\x1b");
+		await s.session.prompt(`/btw save ${title}`);
+	};
+
+	const store = new SideHistoryStore();
+	const idA = resolveProjectIdentity(projA);
+
+	// Save 3 conversations in Project A.
+	await saveNewInSession(sA, "Q1", "First");
+	await saveNewInSession(sA, "Q2", "Second");
+	await saveNewInSession(sA, "Q3", "Third");
+	assert.equal(store.listProject(idA.hash).length, 3);
+
+	// 4th save prompts for replacement; cancelling keeps it ephemeral and preserves all 3.
+	selectChoice = () => undefined;
+	await saveNewInSession(sA, "Q4", "Fourth");
+	assert.equal(sA.selectPrompts.length, 1);
+	assert.match(sA.selectPrompts[0]!.title, /Project limit \(3\/3\)/);
+	assert.equal(sA.selectPrompts[0]!.options.length, 3);
+	assert.match(sA.notifications.at(-1)!.message, /Save cancelled/);
+	assert.deepEqual(
+		store
+			.listProject(idA.hash)
+			.map((c) => c.title)
+			.sort(),
+		["First", "Second", "Third"],
+	);
+
+	// Confirming replacement of "Second" deletes it and saves "Fourth".
+	selectChoice = (opts) => opts.find((o) => o.includes("Second"));
+	await sA.session.prompt("/btw save Fourth");
+	assert.equal(sA.selectPrompts.length, 2);
+	assert.match(sA.notifications.at(-1)!.message, /Replaced "Second" and saved "Fourth"/);
+	assert.deepEqual(
+		store
+			.listProject(idA.hash)
+			.map((c) => c.title)
+			.sort(),
+		["First", "Fourth", "Third"],
+	);
+
+	// Renaming the already-saved 4th conversation updates in place without prompting.
+	await sA.session.prompt("/btw save Fourth renamed");
+	assert.equal(sA.selectPrompts.length, 2);
+	assert.deepEqual(
+		store
+			.listProject(idA.hash)
+			.map((c) => c.title)
+			.sort(),
+		["First", "Fourth renamed", "Third"],
+	);
+
+	// Seed 7 more saved chats across Projects B, C, D to hit global limit (10).
+	const now = Date.now();
+	for (const [dir, count] of [
+		[projB, 3],
+		[projC, 3],
+		[projD, 1],
+	] as const) {
+		const id = resolveProjectIdentity(dir);
+		for (let i = 1; i <= count; i++) {
+			store.save({
+				version: 1,
+				id: `${id.hash}-${i}`,
+				title: `${id.name} chat ${i}`,
+				projectHash: id.hash,
+				projectRoot: id.root,
+				projectName: id.name,
+				createdAt: now - i * 1000,
+				updatedAt: now - i * 1000,
+				snapshot: blankSnapshot,
+				turns: [
+					{
+						id: 1,
+						question: "q",
+						answer: "a",
+						timestamp: now,
+						source: { api: "openai-responses", model: "btw-mock", provider: "mock-btw", timestamp: now },
+					},
+				],
+			});
+		}
+	}
+	assert.equal(store.listAll().length, 10);
+
+	// In Project E (0 local, 10 global), /save inside the overlay opens the global ReplacePicker!
+	const sE = await startPiSession({ t, cwd: projE, providerHandler });
+	await sE.session.prompt("/btw Project E question");
+	await waitFor(() => !!sE.getActiveOverlay()?.component.render(76).join("\n").includes("ok"));
+	for (const ch of "/save Project E chat\r") sE.getActiveOverlay()!.component.handleInput?.(ch);
+	const globalPickerView = sE.getActiveOverlay()!.component.render(80).map(stripTerminalSequences).join("\n");
+	assert.match(globalPickerView, /Global limit \(10\/10\)/);
+	assert.match(globalPickerView, /\[limit-proj-/);
+	sE.getActiveOverlay()!.component.handleInput?.("\r"); // replace first global candidate
+
+	assert.equal(store.listAll().length, 10);
+	assert.equal(store.listProject(resolveProjectIdentity(projE).hash).length, 1);
+	assert.equal(store.listProject(resolveProjectIdentity(projE).hash)[0]!.title, "Project E chat");
+	sE.sendTerminalInput("\x1b");
+});
+
+test("end-to-end: /btw clear, /side clear, /btw clear all, history deletion, and startup 48h pruning", async (t) => {
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const agentDir = mkdtempSync(join(tempDir, "clear-agent-"));
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	t.after(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	});
+
+	const projA = mkdtempSync(join(tempDir, "clear-proj-a-"));
+	const projB = mkdtempSync(join(tempDir, "clear-proj-b-"));
+	const idA = resolveProjectIdentity(projA);
+	const idB = resolveProjectIdentity(projB);
+
+	const providerHandler = () => {
+		const stream = createAssistantMessageEventStream();
+		const msg = makeAssistantMessage({ text: "reply", provider: "mock-btw", model: "btw-mock" });
+		queueMicrotask(() => {
+			stream.push({ type: "done", reason: "stop", message: msg });
+			stream.end();
+		});
+		return stream;
+	};
+
+	const { session, notifications, getActiveOverlay, sendTerminalInput } = await startPiSession({
+		t,
+		cwd: projA,
+		providerHandler,
+	});
+	await session.prompt("Main session message");
+	const mainEntries = session.sessionManager.getEntries().length;
+
+	// Configure layout to verify /btw clear preserves layout settings.
+	await session.prompt("/btw size large");
+	await session.prompt("/btw pos tr");
+
+	// 1. /btw clear on ephemeral chat clears active chat & closes overlay while preserving layout & main chat.
+	await session.prompt("/btw Ephemeral question");
+	await waitFor(() => !!getActiveOverlay()?.component.render(76).join("\n").includes("reply"));
+	await session.prompt("/btw clear");
+	assert.equal(getActiveOverlay(), undefined);
+	assert.match(notifications.at(-1)!.message, /Side chat cleared/);
+
+	await session.prompt("/btw size");
+	assert.match(notifications.at(-1)!.message, /large/);
+	await session.prompt("/btw position");
+	assert.match(notifications.at(-1)!.message, /top-right/);
+
+	// 2. /side clear on a saved chat deletes its persisted file too.
+	const store = new SideHistoryStore();
+	await session.prompt("/btw Saved question");
+	await waitFor(() => !!getActiveOverlay()?.component.render(76).join("\n").includes("reply"));
+	sendTerminalInput("\x1b");
+	await session.prompt("/side save Delete me");
+	assert.equal(store.listProject(idA.hash).length, 1);
+
+	await session.prompt("/side clear");
+	assert.equal(store.listProject(idA.hash).length, 0);
+	assert.match(notifications.at(-1)!.message, /deleted from saved history/);
+
+	// 3. /btw clear all deletes all saved conversations in Project A without touching Project B.
+	const now = Date.now();
+	for (const [id, title] of [
+		["a1", "A One"],
+		["a2", "A Two"],
+	] as const) {
+		store.save({
+			version: 1,
+			id,
+			title,
+			projectHash: idA.hash,
+			projectRoot: idA.root,
+			projectName: idA.name,
+			createdAt: now,
+			updatedAt: now,
+			snapshot: blankSnapshot,
+			turns: [
+				{
+					id: 1,
+					question: title,
+					answer: "a",
+					timestamp: now,
+					source: { api: "openai-responses", model: "btw-mock", provider: "mock-btw", timestamp: now },
+				},
+			],
+		});
+	}
+	store.save({
+		version: 1,
+		id: "b1",
+		title: "Project B Safe",
+		projectHash: idB.hash,
+		projectRoot: idB.root,
+		projectName: idB.name,
+		createdAt: now,
+		updatedAt: now,
+		snapshot: blankSnapshot,
+		turns: [
+			{
+				id: 1,
+				question: "B",
+				answer: "b",
+				timestamp: now,
+				source: { api: "openai-responses", model: "btw-mock", provider: "mock-btw", timestamp: now },
+			},
+		],
+	});
+
+	await session.prompt("/btw clear all");
+	assert.equal(store.listProject(idA.hash).length, 0);
+	assert.equal(store.listProject(idB.hash).length, 1);
+	assert.match(notifications.at(-1)!.message, /Cleared 2 saved side conversations/);
+	assert.equal(session.sessionManager.getEntries().length, mainEntries);
+
+	// 4. Expired files (>48h old) are pruned automatically on session_start.
+	const expiredPath = join(store.historyDir, idB.hash, "b1.json");
+	const data = JSON.parse(readFileSync(expiredPath, "utf8")) as SavedConversation;
+	data.updatedAt = Date.now() - EXPIRY_MS - 60_000;
+	writeFileSync(expiredPath, JSON.stringify(data, null, 2));
+
+	await session.extensionRunner.emit({ type: "session_start", reason: "reload" });
+	assert.equal(existsSync(expiredPath), false);
+	assert.equal(store.listAll().length, 0);
+});

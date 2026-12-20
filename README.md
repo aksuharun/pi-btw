@@ -12,9 +12,9 @@ Ask read-only, context-aware side questions in [Pi](https://pi.dev/) without int
 - Runs independently while the main agent is streaming or executing tools.
 - Defaults to Pi's active model and uses Pi's authentication without declaring or executing tools.
 - **Ctrl+P** cycles through available scoped models in session order (all available models if unscoped). **Shift+Tab** cycles the current model's supported reasoning levels. Both follow Pi's configured shortcuts and affect only the side chat's next request, leaving the draft and any active reply intact.
-- Inside the side chat, enter `/model` to search available models. Use ↑/↓ and Enter to select, or Esc to cancel. This changes only the side chat. Select **Use main agent's model** to follow Pi's active model again.
+- Inside the side chat, enter `/model` to search available models, or `/save [name]` to persist the conversation. Use ↑/↓ and Enter to select, or Esc to cancel. Selecting **Use main agent's model** follows Pi's active model again.
 - `/btw resume` keeps the selection. A new `/btw` or `/btw fresh` follows the main model again.
-- Keeps one in-memory side conversation per Pi session that you can dismiss and reopen anytime.
+- Ephemeral by default — unsaved conversations stay in memory only for the current Pi session. Opt in per conversation with `/btw save` (or `/save` inside the overlay) to keep up to **3 saved conversations per project** and **10 globally** for **48 hours** of inactivity across sessions and restarts.
 
 ## Installation
 
@@ -32,11 +32,25 @@ If Pi is already running, run `/reload` or restart Pi. Then type `/btw` (or `/si
 
 | Command | Behavior |
 |---|---|
-| `/btw` | Clear the previous side conversation and open an empty overlay. |
-| `/btw <question>` | Clear the previous side conversation, snapshot main context, and immediately submit `<question>`. |
-| `/btw fresh` | Start an empty side chat without the main conversation, project instructions, or working directory. |
+| `/btw` | Start a new ephemeral side conversation in an empty overlay. |
+| `/btw <question>` | Start a new ephemeral side conversation, snapshot main context, and immediately submit `<question>`. |
+| `/btw fresh` | Start an empty ephemeral side chat without the main conversation, project instructions, or working directory. |
 | `/btw fresh <question>` | Start without inherited context and immediately submit `<question>`. |
-| `/btw resume` | Restore the previous chat, including its context mode, history, and draft. Refocuses an already open overlay, or defaults to `/btw` if none exists. |
+| `/btw resume` | Restore the last in-memory chat, including its context mode, history, and draft. Refocuses an already open overlay, or opens an empty chat if none exists. |
+| `/btw save` | Persist the current side conversation (auto-titled from the first question). Also works as `/save` inside the overlay. |
+| `/btw save <name>` | Persist (or rename) the current side conversation with a custom title. Also works as `/save <name>` inside the overlay. |
+| `/btw history` | Open the saved conversations picker for the current project (`↑/↓` navigate, `Enter` resume, `Del` delete, `Esc` cancel). |
+| `/btw clear` | Clear the current side conversation (and delete it from disk if it was saved). |
+| `/btw clear all` | Delete all saved side conversations for the current project and clear the active side chat. |
+
+### Persistence & history
+
+Side conversations are **ephemeral by default** and show `Ephemeral` in the overlay header. When you want to keep a conversation across main sessions (`/new`, `/resume`, `/fork`) or restarts, run `/btw save [name]` (or `/save [name]` inside the overlay):
+
+- **Auto-persist once saved:** Subsequent completed exchanges, model selections, and reasoning changes automatically update the saved file and reset the 48-hour inactivity timer. The header switches to `Saved · Expires in …`.
+- **Project & global limits:** Up to **3 saved conversations per project** (identified by Git root, falling back to the working directory) and **10 globally**. When a limit is reached, Pi prompts you to choose an existing saved conversation to replace rather than evicting silently.
+- **48-hour expiration:** Saved conversations expire automatically after 48 hours of inactivity and are cleaned up on startup and side-chat access. Resuming a saved conversation resets its timer.
+- **Context continuity:** Resuming a saved conversation restores its original main-context snapshot (or stays context-free for `/btw fresh`). Internal reasoning/thinking and incomplete or failed responses are never persisted.
 
 ### Overlay size
 
@@ -90,9 +104,9 @@ Size and position apply on the next open. Use `/btw resume` to keep your chat an
 
 - **Read-only:** Side requests never declare or invoke tools and cannot edit files or run commands.
 - **Isolated:** Side questions and answers are never written to Pi's session history or main context window.
-- **Privacy:** By default, each request sends a snapshot (including project instructions, working directory, tool arguments and results) and recent side exchanges to the currently selected provider. `/btw fresh` skips the snapshot entirely, including on follow-ups. Switching models can send earlier data to a different provider. Direct model requests bypass main-agent context hooks, including redaction hooks. Do not use this command if you rely on those hooks to protect sensitive information.
+- **Privacy:** By default, each request sends a snapshot (including project instructions, working directory, tool arguments and results) and recent side exchanges to the currently selected provider. `/btw fresh` skips the snapshot entirely, including on follow-ups. Switching models can send earlier data to a different provider. Direct model requests bypass main-agent context hooks, including redaction hooks. Saved conversations are written locally (`0600`) under Pi's agent directory (`pi-btw/history/`) without internal thinking blocks and expire after 48 hours of inactivity. Do not use this command if you rely on context redaction hooks to protect sensitive information.
 - **Context limits:** The extension reserves reply space, drops older exchanges and shortens the snapshot as necessary. Oversized questions must be shortened.
-- **Session-scoped:** One side conversation is kept in memory per Pi session; switching sessions (`/new`, `/resume`, `/fork`), reloading, or exiting clears it and cancels any in-flight side request.
+- **Lifecycle:** Unsaved side conversations stay in memory only for the current Pi session; switching sessions (`/new`, `/resume`, `/fork`), reloading, or exiting clears them and cancels any in-flight side request. Explicitly saved conversations remain available through `/btw history` until deleted or expired.
 
 ## Development
 
