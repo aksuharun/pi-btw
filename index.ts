@@ -1,0 +1,121 @@
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getBtwCompletions, parseBtwCommand } from "./src/command.ts";
+import { snapshotMainContext } from "./src/context.ts";
+import { SideConversation, type SideModelClient } from "./src/conversation.ts";
+import { BTW_OVERLAY_OPTIONS, BtwOverlay } from "./src/overlay.ts";
+
+export default function btw(pi: ExtensionAPI): void {
+	let activeSessionCtx: ExtensionContext | undefined;
+	let currentSessionId: string | undefined;
+	let currentConversation: SideConversation | undefined;
+	let closeActiveOverlay: (() => void) | undefined;
+	let shutDown = false;
+
+	function closeOverlay(): void {
+		const close = closeActiveOverlay;
+		closeActiveOverlay = undefined;
+		close?.();
+	}
+
+	function resetConversation(): void {
+		closeOverlay();
+		currentConversation?.dispose();
+		currentConversation = undefined;
+	}
+
+	function openConversation(ctx: ExtensionCommandContext): SideConversation {
+		resetConversation();
+		currentConversation = new SideConversation({
+			snapshot: snapshotMainContext(ctx),
+			client: createModelClient(ctx),
+		});
+		return currentConversation;
+	}
+
+	function createModelClient(fallbackCtx: ExtensionCommandContext): SideModelClient {
+		return {
+			getModel: () => (activeSessionCtx ?? fallbackCtx).model,
+			getThinkingLevel: () => pi.getThinkingLevel(),
+			streamSimple: (model, context, options) =>
+				(activeSessionCtx ?? fallbackCtx).modelRegistry.streamSimple(model, context, options),
+		};
+	}
+
+	pi.on("session_start", (event, ctx) => {
+		shutDown = false;
+		const nextSessionId = ctx.sessionManager.getSessionId();
+		if (
+			currentSessionId !== undefined &&
+			(currentSessionId !== nextSessionId ||
+				event.reason === "new" ||
+				event.reason === "resume" ||
+				event.reason === "fork" ||
+				event.reason === "reload")
+		) {
+			resetConversation();
+		}
+		activeSessionCtx = ctx;
+		currentSessionId = nextSessionId;
+	});
+
+	pi.on("model_select", (_event, ctx) => {
+		activeSessionCtx = ctx;
+	});
+
+	pi.on("session_shutdown", () => {
+		shutDown = true;
+		resetConversation();
+		activeSessionCtx = undefined;
+		currentSessionId = undefined;
+	});
+
+	pi.registerCommand("btw", {
+		description: "Open a read-only side conversation (/btw, /btw <question>, /btw resume)",
+		getArgumentCompletions: (prefix) =>
+			getBtwCompletions({ argumentPrefix: prefix, hasPrevious: !!currentConversation }),
+		async handler(args, ctx) {
+			if (shutDown) return;
+			activeSessionCtx = ctx;
+			currentSessionId = ctx.sessionManager.getSessionId();
+
+			if (ctx.mode !== "tui" || !ctx.hasUI) {
+				ctx.ui.notify("Side chat (/btw) requires interactive TUI mode.", "warning");
+				return;
+			}
+
+			const parsed = parseBtwCommand(args);
+
+			closeOverlay();
+			const conversation =
+				parsed.action === "resume" && currentConversation ? currentConversation : openConversation(ctx);
+
+			if (parsed.action === "new" && parsed.question) {
+				void conversation.submit(parsed.question);
+			}
+
+			await ctx.ui.custom<void>(
+				(tui, theme, keybindings, done) => {
+					const finish = () => {
+						if (closeActiveOverlay === finish) {
+							closeActiveOverlay = undefined;
+						}
+						done();
+					};
+					closeActiveOverlay = finish;
+					return new BtwOverlay({
+						tui,
+						theme,
+						keybindings,
+						conversation,
+						getModelLabel: () => (activeSessionCtx ?? ctx).model?.id,
+						done: finish,
+					});
+				},
+				{
+					overlay: true,
+					overlayOptions: BTW_OVERLAY_OPTIONS,
+				},
+			);
+		},
+	});
+}

@@ -1,0 +1,685 @@
+import { highlightCode, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
+import {
+	type Component,
+	CURSOR_MARKER,
+	Editor,
+	type EditorTheme,
+	type Focusable,
+	Markdown,
+	type MarkdownTheme,
+	matchesKey,
+	type OverlayOptions,
+	renderFakeCursor,
+	sliceByColumn,
+	truncateToWidth,
+	type TUI,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+	visibleWidth,
+	wrapTextWithAnsi,
+	stripTerminalSequences,
+} from "@earendil-works/pi-tui";
+import type { SideConversation } from "./conversation.ts";
+import type { SideTurn } from "./context.ts";
+
+function terminalText(text: string): string {
+	return stripTerminalSequences(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_INTERVAL_MS = 80;
+const OVERLAY_MAX_HEIGHT_PERCENT = 82;
+const OVERLAY_MARGIN = 1;
+const FAKE_CURSOR_MARKER = renderFakeCursor("X").split("X")[0] ?? "";
+
+export const BTW_OVERLAY_OPTIONS: OverlayOptions = {
+	width: "84%",
+	minWidth: 50,
+	maxHeight: `${OVERLAY_MAX_HEIGHT_PERCENT}%`,
+	anchor: "center",
+	margin: OVERLAY_MARGIN,
+};
+
+export interface BtwOverlayOptions {
+	tui: TUI;
+	theme: Theme;
+	keybindings: KeybindingsManager;
+	conversation: SideConversation;
+	getModelLabel: () => string | undefined;
+	done: () => void;
+}
+
+export function resolveMaxOverlayHeight(termRows: number): number {
+	const rows = Number.isFinite(termRows) && termRows > 0 ? Math.floor(termRows) : 24;
+	const availHeight = Math.max(1, rows - OVERLAY_MARGIN * 2);
+	const parsed = Math.floor((rows * OVERLAY_MAX_HEIGHT_PERCENT) / 100);
+	return Math.max(1, Math.min(parsed, availHeight));
+}
+
+function createMarkdownTheme(theme: Theme): MarkdownTheme {
+	return {
+		heading: (text) => theme.fg("mdHeading", text),
+		link: (text) => theme.fg("mdLink", text),
+		linkUrl: (text) => theme.fg("mdLinkUrl", text),
+		code: (text) => theme.fg("mdCode", text),
+		codeBlock: (text) => theme.fg("mdCodeBlock", text),
+		codeBlockBorder: (text) => theme.fg("mdCodeBlockBorder", text),
+		quote: (text) => theme.fg("mdQuote", text),
+		quoteBorder: (text) => theme.fg("mdQuoteBorder", text),
+		hr: (text) => theme.fg("mdHr", text),
+		listBullet: (text) => theme.fg("mdListBullet", text),
+		bold: (text) => theme.bold(text),
+		italic: (text) => theme.italic(text),
+		underline: (text) => theme.underline(text),
+		strikethrough: (text) => theme.strikethrough(text),
+		highlightCode: (code, lang) => {
+			try {
+				return highlightCode(code, lang);
+			} catch {
+				return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
+			}
+		},
+	};
+}
+
+function createEditorTheme(theme: Theme): EditorTheme {
+	return {
+		borderColor: (text) => theme.fg("border", text),
+		selectList: {
+			selectedPrefix: (text) => theme.fg("accent", text),
+			selectedText: (text) => theme.fg("accent", text),
+			description: (text) => theme.fg("muted", text),
+			scrollInfo: (text) => theme.fg("muted", text),
+			noMatch: (text) => theme.fg("muted", text),
+		},
+	};
+}
+
+function padRightVisible({ text, targetWidth }: { text: string; targetWidth: number }): string {
+	const current = visibleWidth(text);
+	if (current === targetWidth) return text;
+	if (current > targetWidth) {
+		const clipped = sliceByColumn(text, 0, targetWidth, true);
+		const clippedWidth = visibleWidth(clipped);
+		return clipped + " ".repeat(Math.max(0, targetWidth - clippedWidth));
+	}
+	return text + " ".repeat(targetWidth - current);
+}
+
+function buildTopBorder({
+	width,
+	theme,
+	modelLabel,
+}: {
+	width: number;
+	theme: Theme;
+	modelLabel: string | undefined;
+}): string {
+	const border = (str: string) => theme.fg("borderAccent", str);
+	const innerWidth = Math.max(0, width - 2);
+	if (innerWidth === 0) return border("╭╮").slice(0, width);
+
+	const title = ` ${theme.bold(theme.fg("accent", "/btw"))} ${theme.fg("muted", "Side Chat")} `;
+	const rightRaw = modelLabel ? ` ${terminalText(modelLabel)} · read-only ` : " read-only ";
+	const right = theme.fg("dim", rightRaw);
+
+	const titleWidth = visibleWidth(title);
+	const rightWidth = visibleWidth(right);
+
+	if (titleWidth + rightWidth + 3 <= innerWidth) {
+		const middleLen = innerWidth - 1 - titleWidth - rightWidth - 1;
+		return `${border("╭─")}${title}${border("─".repeat(middleLen))}${right}${border("─╮")}`;
+	}
+
+	if (titleWidth + 2 <= innerWidth) {
+		const rightLen = innerWidth - 1 - titleWidth;
+		return `${border("╭─")}${title}${border("─".repeat(rightLen))}${border("╮")}`;
+	}
+
+	const compact = truncateToWidth(title, innerWidth, "…");
+	const rest = Math.max(0, innerWidth - visibleWidth(compact));
+	return `${border("╭")}${compact}${border("─".repeat(rest))}${border("╮")}`;
+}
+
+function buildDividerLine({
+	width,
+	theme,
+	editorDivider,
+	linesAbove,
+	linesBelow,
+}: {
+	width: number;
+	theme: Theme;
+	editorDivider: string;
+	linesAbove: number;
+	linesBelow: number;
+}): string {
+	const border = (str: string) => theme.fg("borderAccent", str);
+	const innerWidth = Math.max(0, width - 2);
+	if (innerWidth === 0) return border("├┤").slice(0, width);
+
+	// Preserve Editor's own multiline scroll indicator when the input itself scrolls.
+	if (editorDivider.includes("more")) {
+		return `${border("├")}${padRightVisible({ text: editorDivider, targetWidth: innerWidth })}${border("┤")}`;
+	}
+
+	const parts: string[] = [];
+	if (linesAbove > 0) parts.push(`↑ ${linesAbove}`);
+	if (linesBelow > 0) parts.push(`↓ ${linesBelow}`);
+
+	if (parts.length === 0) {
+		return `${border("├")}${theme.fg("border", "─".repeat(innerWidth))}${border("┤")}`;
+	}
+
+	const badge = ` ${parts.join(" · ")} `;
+	const badgeWidth = visibleWidth(badge);
+	if (badgeWidth + 2 > innerWidth) {
+		return `${border("├")}${theme.fg("border", "─".repeat(innerWidth))}${border("┤")}`;
+	}
+
+	const leftRuleLen = innerWidth - badgeWidth - 1;
+	return `${border("├")}${theme.fg("border", "─".repeat(leftRuleLen))}${theme.fg("muted", badge)}${theme.fg("border", "─")}${border("┤")}`;
+}
+
+/**
+ * Interactive floating overlay for `/btw` side conversations.
+ *
+ * Features:
+ * - Scrollable Markdown transcript with auto-follow during streaming
+ * - Embedded multiline Pi `Editor` (Enter submits, Shift+Enter inserts newline)
+ * - `Esc` dismisses while preserving conversation + input draft
+ * - `Ctrl+C` cancels an active stream (or clears input / closes when idle)
+ * - Keyboard and mouse-wheel scrolling
+ */
+export class BtwOverlay implements Component, Focusable {
+	readonly capturesViewportInput = true;
+
+	private readonly tui: TUI;
+	private readonly theme: Theme;
+	private readonly keybindings: KeybindingsManager;
+	private readonly conversation: SideConversation;
+	private readonly getModelLabel: () => string | undefined;
+	private readonly done: () => void;
+
+	private readonly editor: Editor;
+	private readonly markdownTheme: MarkdownTheme;
+	private readonly markdownByTurn = new Map<number, { markdown: Markdown; answer: string }>();
+	private readonly unsubscribe: () => void;
+
+	private _focused = false;
+	private scrollTop = 0;
+	private followEnd = true;
+	private lastContentHeight = 0;
+	private lastViewportHeight = 1;
+	private lastEditorStartRow = 0;
+	private lastEditorHeight = 0;
+	private editorRowOffset = 0;
+	private spinnerIndex = 0;
+	private spinnerTimer: ReturnType<typeof setInterval> | undefined;
+	private disposed = false;
+
+	private cachedContentWidth: number | undefined;
+	private cachedContentKey: string | undefined;
+	private cachedContentLines: string[] | undefined;
+
+	constructor(options: BtwOverlayOptions) {
+		this.tui = options.tui;
+		this.theme = options.theme;
+		this.keybindings = options.keybindings;
+		this.conversation = options.conversation;
+		this.getModelLabel = options.getModelLabel;
+		this.done = options.done;
+
+		this.markdownTheme = createMarkdownTheme(this.theme);
+		this.editor = new Editor(this.tui, createEditorTheme(this.theme), { paddingX: 1 });
+		if (this.conversation.draft) {
+			this.editor.setText(this.conversation.draft);
+		}
+		this.editor.disableSubmit = this.conversation.isStreaming;
+
+		this.editor.onChange = () => {
+			this.conversation.draft = this.editor.getExpandedText();
+		};
+
+		this.editor.onSubmit = (text) => {
+			const trimmed = text.trim();
+			if (!trimmed || this.conversation.isStreaming || this.conversation.isDisposed) {
+				return;
+			}
+			this.conversation.draft = "";
+			this.followEnd = true;
+			void this.conversation.submit(trimmed);
+		};
+
+		this.unsubscribe = this.conversation.subscribe(() => {
+			if (this.disposed) return;
+			this.editor.disableSubmit = this.conversation.isStreaming;
+			this.syncSpinner();
+			this.clearContentCache();
+			this.tui.requestRender();
+		});
+
+		this.syncSpinner();
+	}
+
+	get focused(): boolean {
+		return this._focused;
+	}
+
+	set focused(value: boolean) {
+		this._focused = value;
+		this.editor.focused = value;
+	}
+
+	private syncSpinner(): void {
+		const shouldRun = !this.disposed && this.conversation.isStreaming;
+		if (shouldRun && !this.spinnerTimer) {
+			this.spinnerTimer = setInterval(() => {
+				if (this.disposed || !this.conversation.isStreaming) {
+					this.stopSpinner();
+					return;
+				}
+				this.spinnerIndex = (this.spinnerIndex + 1) % SPINNER_FRAMES.length;
+				this.clearContentCache();
+				this.tui.requestRender();
+			}, SPINNER_INTERVAL_MS);
+			this.spinnerTimer.unref();
+		} else if (!shouldRun && this.spinnerTimer) {
+			this.stopSpinner();
+		}
+	}
+
+	private stopSpinner(): void {
+		if (!this.spinnerTimer) return;
+		clearInterval(this.spinnerTimer);
+		this.spinnerTimer = undefined;
+	}
+
+	private clearContentCache(): void {
+		this.cachedContentWidth = undefined;
+		this.cachedContentKey = undefined;
+		this.cachedContentLines = undefined;
+	}
+
+	private scrollBy(delta: number): void {
+		if (delta === 0) return;
+		const maxScrollTop = Math.max(0, this.lastContentHeight - this.lastViewportHeight);
+		const start = this.followEnd ? maxScrollTop : this.scrollTop;
+		const next = Math.max(0, Math.min(maxScrollTop, start + delta));
+		const nextFollowEnd = next >= maxScrollTop;
+		if (next === this.scrollTop && nextFollowEnd === this.followEnd) {
+			return;
+		}
+		this.scrollTop = next;
+		this.followEnd = nextFollowEnd;
+		this.tui.requestRender();
+	}
+
+	private scrollToTop(): void {
+		const maxScrollTop = Math.max(0, this.lastContentHeight - this.lastViewportHeight);
+		const nextFollowEnd = maxScrollTop === 0;
+		if (this.scrollTop === 0 && this.followEnd === nextFollowEnd) return;
+		this.scrollTop = 0;
+		this.followEnd = nextFollowEnd;
+		this.tui.requestRender();
+	}
+
+	private scrollToBottom(): void {
+		const maxScrollTop = Math.max(0, this.lastContentHeight - this.lastViewportHeight);
+		if (this.scrollTop === maxScrollTop && this.followEnd) return;
+		this.scrollTop = maxScrollTop;
+		this.followEnd = true;
+		this.tui.requestRender();
+	}
+
+	private dismiss(): void {
+		this.conversation.draft = this.editor.getExpandedText();
+		this.done();
+	}
+
+	handleInput(data: string): void {
+		if (matchesKey(data, "escape")) {
+			this.dismiss();
+			return;
+		}
+
+		if (matchesKey(data, "ctrl+c")) {
+			if (this.conversation.isStreaming) {
+				this.conversation.cancelActiveRequest();
+				return;
+			}
+			if (this.editor.getText().length > 0) {
+				this.editor.setText("");
+				this.conversation.draft = "";
+				this.tui.requestRender();
+				return;
+			}
+			this.dismiss();
+			return;
+		}
+
+		if (this.handleScroll(data)) return;
+		this.editor.handleInput(data);
+		this.tui.requestRender();
+	}
+
+	private handleScroll(data: string): boolean {
+		const page = Math.max(1, this.lastViewportHeight - 2);
+		const half = Math.max(1, Math.floor(this.lastViewportHeight / 2));
+		if (this.keybindings.matches(data, "tui.altScreen.pageUp") || matchesKey(data, "pageUp")) this.scrollBy(-page);
+		else if (this.keybindings.matches(data, "tui.altScreen.pageDown") || matchesKey(data, "pageDown"))
+			this.scrollBy(page);
+		else if (this.keybindings.matches(data, "tui.altScreen.halfPageUp")) this.scrollBy(-half);
+		else if (this.keybindings.matches(data, "tui.altScreen.halfPageDown")) this.scrollBy(half);
+		else return this.handleNavigation(data);
+		return true;
+	}
+
+	private handleNavigation(data: string): boolean {
+		if (matchesKey(data, "shift+pageUp") || matchesKey(data, "ctrl+home")) this.scrollToTop();
+		else if (matchesKey(data, "shift+pageDown") || matchesKey(data, "ctrl+end")) this.scrollToBottom();
+		else if (this.lineKey({ data, direction: "up" })) this.scrollBy(-3);
+		else if (this.lineKey({ data, direction: "down" })) this.scrollBy(3);
+		else return this.scrollWhenEmpty(data);
+		return true;
+	}
+
+	private scrollWhenEmpty(data: string): boolean {
+		if (this.editor.getText()) return false;
+		if (matchesKey(data, "up")) this.scrollBy(-1);
+		else if (matchesKey(data, "down")) this.scrollBy(1);
+		else return false;
+		return true;
+	}
+
+	private lineKey({ data, direction }: { data: string; direction: "up" | "down" }): boolean {
+		const action = direction === "up" ? "tui.altScreen.lineUp" : "tui.altScreen.lineDown";
+		return (
+			this.keybindings.matches(data, action) ||
+			matchesKey(data, `alt+${direction}`) ||
+			matchesKey(data, `shift+${direction}`)
+		);
+	}
+
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type === "wheel") {
+			const delta = event.wheelDelta ?? 0;
+			if (delta !== 0) {
+				this.scrollBy(delta);
+			}
+			return { handled: true, render: true };
+		}
+
+		if (
+			event.type === "click" &&
+			event.y > this.lastEditorStartRow &&
+			event.y < this.lastEditorStartRow + this.lastEditorHeight - 1
+		) {
+			const result = this.editor.handleMouse({
+				...event,
+				x: Math.max(0, event.x - 1),
+				y: event.y - this.lastEditorStartRow + this.editorRowOffset,
+				width: Math.max(1, event.width - 2),
+				height: this.lastEditorHeight,
+			});
+			return result ? { ...result, focus: true } : { handled: true, focus: true };
+		}
+
+		return { handled: true, focus: true };
+	}
+
+	private getOrUpdateMarkdown(turn: SideTurn): Markdown {
+		const cached = this.markdownByTurn.get(turn.id);
+		if (cached?.answer === turn.answer) return cached.markdown;
+		const markdown = new Markdown(terminalText(turn.answer), 0, 0, this.markdownTheme);
+		this.markdownByTurn.set(turn.id, { markdown, answer: turn.answer });
+		return markdown;
+	}
+
+	private computeContentKey(): string {
+		const turns = this.conversation.turns;
+		if (turns.length === 0) {
+			return `empty:${this.conversation.snapshot.messageCount}:${this.conversation.snapshot.truncated}`;
+		}
+		const spinner = this.conversation.isStreaming ? this.spinnerIndex : -1;
+		return `${spinner}|${turns
+			.map((t) => `${t.id}:${t.status}:${t.answer.length}:${t.thinking.length}:${t.errorMessage ?? ""}`)
+			.join("|")}`;
+	}
+
+	private welcomeLines(contentWidth: number): string[] {
+		const lines: string[] = [];
+		const snapshot = this.conversation.snapshot;
+		const contextNote =
+			snapshot.messageCount > 0
+				? `Context snapshot: ${snapshot.messageCount} ${snapshot.messageCount === 1 ? "message" : "messages"} from the main session${snapshot.truncated ? " (recent window)" : ""}.`
+				: "Main session has no messages yet.";
+
+		lines.push("");
+		lines.push(
+			...wrapTextWithAnsi(
+				this.theme.fg("text", "Ask a quick side question without interrupting the main agent."),
+				contentWidth,
+			),
+		);
+		lines.push("");
+		lines.push(...wrapTextWithAnsi(this.theme.fg("muted", contextNote), contentWidth));
+		lines.push(
+			...wrapTextWithAnsi(
+				this.theme.fg(
+					"dim",
+					"Read-only (no tools). History stays out of the main chat. Esc closes and keeps this chat for /btw resume.",
+				),
+				contentWidth,
+			),
+		);
+		return lines;
+	}
+
+	private assistantHeader(turn: SideTurn): string {
+		const spinner = SPINNER_FRAMES[this.spinnerIndex]!;
+		let assistantHeader = this.theme.bold(this.theme.fg("muted", "Assistant"));
+		if (turn.status === "streaming") {
+			const statusText = turn.answer
+				? `${spinner} streaming`
+				: turn.thinking
+					? `${spinner} thinking…`
+					: `${spinner} waiting…`;
+			assistantHeader += ` ${this.theme.fg("accent", statusText)}`;
+		} else if (turn.status === "aborted") {
+			assistantHeader += ` ${this.theme.fg("warning", "(cancelled)")}`;
+		} else if (turn.status === "error") {
+			assistantHeader += ` ${this.theme.fg("error", "(error)")}`;
+		}
+		return assistantHeader;
+	}
+
+	private appendQuestion({
+		lines,
+		question,
+		contentWidth,
+	}: {
+		lines: string[];
+		question: string;
+		contentWidth: number;
+	}): void {
+		lines.push(this.theme.bold(this.theme.fg("accent", "You")));
+		for (const rawLine of terminalText(question).split("\n")) {
+			if (!rawLine) lines.push("");
+			else for (const line of wrapTextWithAnsi(this.theme.fg("text", rawLine), contentWidth)) lines.push(line);
+		}
+	}
+
+	private appendTurn({
+		lines,
+		turn,
+		contentWidth,
+	}: {
+		lines: string[];
+		turn: SideTurn;
+		contentWidth: number;
+	}): void {
+		this.appendQuestion({ lines, question: turn.question, contentWidth });
+		lines.push("", this.assistantHeader(turn));
+		if (turn.answer) {
+			for (const line of this.getOrUpdateMarkdown(turn).render(contentWidth)) lines.push(line);
+		}
+		if (turn.status === "error" && turn.errorMessage) {
+			if (turn.answer) lines.push("");
+			const error = this.theme.fg("error", `Error: ${terminalText(turn.errorMessage)}`);
+			for (const line of wrapTextWithAnsi(error, contentWidth)) lines.push(line);
+		}
+	}
+
+	private renderTranscriptLines(contentWidth: number): string[] {
+		const key = this.computeContentKey();
+		if (this.cachedContentLines && this.cachedContentWidth === contentWidth && this.cachedContentKey === key) {
+			return this.cachedContentLines;
+		}
+
+		const lines: string[] = [];
+		const turns = this.conversation.turns;
+
+		if (!turns.length) return this.welcomeLines(contentWidth);
+		for (const turn of turns) {
+			if (lines.length) lines.push("");
+			this.appendTurn({ lines, turn, contentWidth });
+		}
+
+		this.cachedContentWidth = contentWidth;
+		this.cachedContentKey = key;
+		this.cachedContentLines = lines;
+		return lines;
+	}
+
+	private renderFooterText(contentWidth: number): string {
+		if (this.conversation.isStreaming) {
+			const spinner = SPINNER_FRAMES[this.spinnerIndex]!;
+			const raw = `${this.theme.fg("accent", `${spinner} Streaming`)}  ${this.theme.fg("dim", "Ctrl+C cancel · PgUp/PgDn scroll · Esc close")}`;
+			return truncateToWidth(raw, contentWidth, "…");
+		}
+		const raw = this.theme.fg("dim", "Enter send · Shift+Enter newline · ↑/↓ or PgUp/PgDn scroll · Esc close");
+		return truncateToWidth(raw, contentWidth, "…");
+	}
+
+	private layoutEditor({ innerWidth, maxHeight }: { innerWidth: number; maxHeight: number }) {
+		// Render editor first so we know its exact height (including borders).
+		const rawEditorLines = this.editor.render(innerWidth);
+		const editorTopBorder = rawEditorLines[0] ?? this.theme.fg("border", "─".repeat(innerWidth));
+		const editorBottomBorder =
+			rawEditorLines[rawEditorLines.length - 1] ?? this.theme.fg("border", "─".repeat(innerWidth));
+		let editorBodyLines = rawEditorLines.slice(1, Math.max(1, rawEditorLines.length - 1));
+		if (editorBodyLines.length === 0) {
+			editorBodyLines = [""];
+		}
+
+		// Fixed chrome: top border (1) + editor top divider (1) + editor bottom divider (1)
+		// + optional footer (1) + bottom border (1).
+		const showFooter = maxHeight >= 7;
+		const fixedChrome = showFooter ? 5 : 4;
+		const minViewportRows = maxHeight >= 8 ? 3 : 1;
+		const maxEditorBodyRows = Math.max(1, maxHeight - fixedChrome - minViewportRows);
+		this.editorRowOffset = 0;
+		if (editorBodyLines.length > maxEditorBodyRows) {
+			const cursorIdx = editorBodyLines.findIndex(
+				(line) =>
+					line.includes(CURSOR_MARKER) || (FAKE_CURSOR_MARKER.length > 0 && line.includes(FAKE_CURSOR_MARKER)),
+			);
+			const start =
+				cursorIdx >= 0
+					? Math.max(0, Math.min(cursorIdx - maxEditorBodyRows + 1, editorBodyLines.length - maxEditorBodyRows))
+					: 0;
+			this.editorRowOffset = start;
+			editorBodyLines = editorBodyLines.slice(start, start + maxEditorBodyRows);
+		}
+
+		return { editorBodyLines, editorTopBorder, editorBottomBorder, showFooter, fixedChrome };
+	}
+
+	render(width: number): string[] {
+		const safeWidth = Math.max(4, Math.floor(width));
+		const innerWidth = Math.max(2, safeWidth - 2);
+		const padX = innerWidth >= 6 ? 1 : 0;
+		const contentWidth = Math.max(1, innerWidth - padX * 2);
+		const border = (str: string) => this.theme.fg("borderAccent", str);
+
+		const maxHeight = resolveMaxOverlayHeight(this.tui.terminal.rows);
+
+		const { editorBodyLines, editorTopBorder, editorBottomBorder, showFooter, fixedChrome } = this.layoutEditor({
+			innerWidth,
+			maxHeight,
+		});
+
+		const chromeRows = fixedChrome + editorBodyLines.length;
+		const viewportHeight = Math.max(1, maxHeight - chromeRows);
+
+		const contentLines = this.renderTranscriptLines(contentWidth);
+		this.lastContentHeight = contentLines.length;
+		this.lastViewportHeight = viewportHeight;
+
+		const maxScrollTop = Math.max(0, contentLines.length - viewportHeight);
+		if (this.followEnd) {
+			this.scrollTop = maxScrollTop;
+		} else {
+			this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxScrollTop));
+		}
+
+		const visibleContent = contentLines.slice(this.scrollTop, this.scrollTop + viewportHeight);
+		const linesAbove = this.scrollTop;
+		const linesBelow = Math.max(0, contentLines.length - (this.scrollTop + visibleContent.length));
+
+		const frameContentRow = (content: string): string => {
+			const padded = padRightVisible({ text: content, targetWidth: contentWidth });
+			return `${border("│")}${" ".repeat(padX)}${padded}${" ".repeat(padX)}${border("│")}`;
+		};
+
+		const lines: string[] = [];
+		lines.push(buildTopBorder({ width: safeWidth, theme: this.theme, modelLabel: this.getModelLabel() }));
+
+		for (let i = 0; i < viewportHeight; i++) {
+			lines.push(frameContentRow(visibleContent[i] ?? ""));
+		}
+
+		this.lastEditorStartRow = lines.length;
+		this.lastEditorHeight = editorBodyLines.length + 2;
+
+		lines.push(
+			buildDividerLine({
+				width: safeWidth,
+				theme: this.theme,
+				editorDivider: editorTopBorder,
+				linesAbove,
+				linesBelow,
+			}),
+		);
+		for (const editorLine of editorBodyLines) {
+			lines.push(`${border("│")}${padRightVisible({ text: editorLine, targetWidth: innerWidth })}${border("│")}`);
+		}
+		lines.push(
+			`${border("├")}${padRightVisible({ text: editorBottomBorder, targetWidth: innerWidth })}${border("┤")}`,
+		);
+		if (showFooter) {
+			lines.push(frameContentRow(this.renderFooterText(contentWidth)));
+		}
+		lines.push(`${border("╰")}${border("─".repeat(innerWidth))}${border("╯")}`);
+
+		return lines;
+	}
+
+	invalidate(): void {
+		this.clearContentCache();
+		for (const { markdown } of this.markdownByTurn.values()) {
+			markdown.invalidate();
+		}
+		this.editor.invalidate();
+	}
+
+	dispose(): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		this.conversation.draft = this.editor.getExpandedText();
+		this.stopSpinner();
+		this.unsubscribe();
+		this.markdownByTurn.clear();
+	}
+}
