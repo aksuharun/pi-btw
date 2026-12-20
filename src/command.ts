@@ -1,6 +1,11 @@
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 
-export type ParsedBtwCommand = { action: "new"; question?: string } | { action: "resume" };
+import { presets, describeSize, positions, type Setting } from "./layout.ts";
+
+export type ParsedBtwCommand =
+	| { action: Setting; value: string }
+	| { action: "new"; question?: string }
+	| { action: "resume" };
 
 /**
  * Parse `/btw` command arguments.
@@ -17,13 +22,12 @@ export function parseBtwCommand(args: string): ParsedBtwCommand {
 	if (trimmed === "resume") {
 		return { action: "resume" };
 	}
+	if (/^size(?:\s|$)/.test(trimmed)) return { action: "size", value: trimmed.slice(4).trim() };
+	const position = /^(?:pos|position)(?:\s+([\s\S]*))?$/.exec(trimmed);
+	if (position) return { action: "position", value: position[1] ?? "" };
 	return { action: "new", question: trimmed };
 }
 
-/**
- * Offer tab-completion for the `resume` subcommand when the user has not
- * already started typing a multi-word question.
- */
 export function getBtwCompletions({
 	argumentPrefix,
 	hasPrevious,
@@ -31,20 +35,40 @@ export function getBtwCompletions({
 	argumentPrefix: string;
 	hasPrevious: boolean;
 }): AutocompleteItem[] | null {
-	if (/\s/.test(argumentPrefix)) {
-		return null;
-	}
 	const prefix = argumentPrefix.toLowerCase();
-	if (!"resume".startsWith(prefix)) {
-		return null;
+	const position = /^(pos|position)\s+(.*)$/.exec(prefix);
+	if (position) {
+		const [, command, query = ""] = position;
+		const matches: AutocompleteItem[] = positions
+			.filter(({ name, short }) => name.startsWith(query) || short.startsWith(query))
+			.map(({ name, short }) => ({
+				label: name,
+				description: short,
+				value: command + " " + (query && short.startsWith(query) ? short : name),
+			}));
+		if ("reset".startsWith(query)) matches.push({ label: "reset", value: command + " reset" });
+		return matches.length ? matches : null;
 	}
-	return [
-		{
-			value: "resume",
-			label: "resume",
-			description: hasPrevious
-				? "Reopen the previous side conversation"
-				: "Start a side conversation (no previous chat yet)",
-		},
-	];
+	const items = /^size\s/.test(prefix)
+		? [
+				...Object.entries(presets).map(([label, size]) => ({
+					value: "size " + label,
+					label,
+					description: describeSize(size),
+				})),
+				{ value: "size reset", label: "reset", description: "Restore medium" },
+			]
+		: [
+				{
+					value: "resume",
+					label: "resume",
+					description: hasPrevious
+						? "Reopen the previous side conversation"
+						: "Start a side conversation (no previous chat yet)",
+				},
+				{ value: "size", label: "size", description: "Show or change overlay size" },
+				{ value: "position", label: "position", description: "Show or change overlay position (pos)" },
+			];
+	const matches = items.filter((item) => item.value.startsWith(prefix));
+	return matches.length ? matches : null;
 }

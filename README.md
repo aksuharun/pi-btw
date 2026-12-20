@@ -2,7 +2,7 @@
 
 Ask read-only, context-aware side questions in [Pi](https://pi.dev/) without interrupting the main agent or polluting the main conversation history.
 
-![Pi’s /btw side chat using Gemini Neon over a main conversation with GPT-6 Luna](docs/side-chat.png)
+![The /btw overlay moves from the center to the top-right and bottom-right, then returns to the center at two larger sizes.](docs/side-chat.gif)
 
 ## Features
 
@@ -32,6 +32,42 @@ If Pi is already running, run `/reload` or restart Pi. Then type `/btw` to open 
 | `/btw` | Clear the previous side conversation and open an empty overlay. |
 | `/btw <question>` | Clear the previous side conversation, snapshot main context, and immediately submit `<question>`. |
 | `/btw resume` | Reopen the previous side conversation with its history and unsent draft intact (or start fresh if none exists). |
+
+### Overlay size
+
+Run these commands in Pi's main prompt. Sizes also accept `s`, `m`, or `l`, for example `/btw size m`. By default, the overlay is horizontally centered and slightly above the midpoint.
+
+| Command | Size |
+|---|---|
+| `/btw size` | Show the saved size |
+| `/btw size small` | 60 columns × 50% height |
+| `/btw size medium` | 70 columns × 60% height (default) |
+| `/btw size large` | 100 columns × 80% height |
+| `/btw size 90 75` | Custom width (50–500 columns) and height (30–100%) |
+| `/btw size reset` | Restore medium |
+
+### Overlay position
+
+| Command | Position |
+|---|---|
+| `/btw position` | Show the saved position |
+| `/btw position top-right` | Use a named position (Tab shows all 25) |
+| `/btw position 50 25` | Center horizontally, a quarter of the way down |
+| `/btw position reset` | Restore the default (50% horizontal, 35% vertical) |
+
+Use `/btw pos` as shorthand for `/btw position`. Use the full name or its initials: `/btw pos tr` means `top-right`, and `/btw pos cr` means `center-right`.
+
+| Vertical ↓ / Horizontal → | 0% | 25% | 50% | 75% | 100% |
+|---|---|---|---|---|---|
+| 0% | `top-left` (`tl`) | `top-center-left` (`tcl`) | `top` (`t`) | `top-center-right` (`tcr`) | `top-right` (`tr`) |
+| 25% | `upper-far-left` (`ufl`) | `upper-left` (`ul`) | `upper-center` (`uc`) | `upper-right` (`ur`) | `upper-far-right` (`ufr`) |
+| 50% | `left` (`l`) | `center-left` (`cl`) | `center` (`c`) | `center-right` (`cr`) | `right` (`r`) |
+| 75% | `lower-far-left` (`lfl`) | `lower-left` (`ll`) | `lower-center` (`lc`) | `lower-right` (`lr`) | `lower-far-right` (`lfr`) |
+| 100% | `bottom-left` (`bl`) | `bottom-center-left` (`bcl`) | `bottom` (`b`) | `bottom-center-right` (`bcr`) | `bottom-right` (`br`) |
+
+Percentages range from 0 to 100 across the space available after accounting for the overlay's dimensions.
+
+Size and position apply on the next open. Use `/btw resume` to keep your chat and draft. Pi saves these preferences independently in its agent directory, not the conversation.
 
 ### Overlay controls
 

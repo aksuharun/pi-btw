@@ -2,7 +2,8 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import { getBtwCompletions, parseBtwCommand } from "./src/command.ts";
 import { snapshotMainContext } from "./src/context.ts";
 import { SideConversation, type SideModelClient } from "./src/conversation.ts";
-import { BTW_OVERLAY_OPTIONS, BtwOverlay } from "./src/overlay.ts";
+import { configureLayout, loadLayout } from "./src/layout.ts";
+import { overlayOptions, BtwOverlay } from "./src/overlay.ts";
 
 export default function btw(pi: ExtensionAPI): void {
 	let activeSessionCtx: ExtensionContext | undefined;
@@ -72,7 +73,8 @@ export default function btw(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("btw", {
-		description: "Open a read-only side conversation (/btw, /btw <question>, /btw resume)",
+		description:
+			"Open a read-only side conversation (/btw, /btw <question>, /btw resume, /btw size, /btw position)",
 		getArgumentCompletions: (prefix) =>
 			getBtwCompletions({ argumentPrefix: prefix, hasPrevious: !!currentConversation }),
 		async handler(args, ctx) {
@@ -86,6 +88,15 @@ export default function btw(pi: ExtensionAPI): void {
 			}
 
 			const parsed = parseBtwCommand(args);
+			if (parsed.action === "size" || parsed.action === "position") {
+				try {
+					ctx.ui.notify("Side chat: " + configureLayout(parsed.action, parsed.value), "info");
+				} catch (error) {
+					ctx.ui.notify(error instanceof Error ? error.message : "Cannot save side chat layout", "error");
+				}
+				return;
+			}
+			const layout = loadLayout();
 
 			closeOverlay();
 			const conversation =
@@ -109,13 +120,14 @@ export default function btw(pi: ExtensionAPI): void {
 						theme,
 						keybindings,
 						conversation,
+						size: layout.size,
 						getModelLabel: () => (activeSessionCtx ?? ctx).model?.id,
 						done: finish,
 					});
 				},
 				{
 					overlay: true,
-					overlayOptions: BTW_OVERLAY_OPTIONS,
+					overlayOptions: overlayOptions(layout),
 				},
 			);
 		},

@@ -1,3 +1,4 @@
+import { presets, type OverlaySize, type loadLayout } from "./layout.ts";
 import { highlightCode, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
@@ -30,17 +31,13 @@ function terminalText(text: string): string {
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_INTERVAL_MS = 80;
-const OVERLAY_MAX_HEIGHT_PERCENT = 65;
 const OVERLAY_MARGIN = 1;
 const FAKE_CURSOR_MARKER = renderFakeCursor("X").split("X")[0] ?? "";
 
-export const BTW_OVERLAY_OPTIONS: OverlayOptions = {
-	width: 70,
-	minWidth: 50,
-	maxHeight: `${OVERLAY_MAX_HEIGHT_PERCENT}%`,
-	anchor: "center",
-	margin: OVERLAY_MARGIN,
-};
+export function overlayOptions({ size, position: [x, y] }: ReturnType<typeof loadLayout>): OverlayOptions {
+	// Render controls height so short terminals can still fit the input row.
+	return { width: size.width, col: `${x}%`, row: `${y}%`, margin: OVERLAY_MARGIN };
+}
 
 type Choice = { label: string; model?: ReturnType<SideConversation["availableModels"]>[number] };
 
@@ -106,6 +103,7 @@ class ModelPicker {
 }
 
 export interface BtwOverlayOptions {
+	size?: OverlaySize;
 	tui: TUI;
 	theme: Theme;
 	keybindings: KeybindingsManager;
@@ -114,11 +112,11 @@ export interface BtwOverlayOptions {
 	done: () => void;
 }
 
-export function resolveMaxOverlayHeight(termRows: number): number {
+export function resolveMaxOverlayHeight(termRows: number, size: OverlaySize = presets.medium): number {
 	const rows = Number.isFinite(termRows) && termRows > 0 ? Math.floor(termRows) : 24;
 	const availHeight = Math.max(1, rows - OVERLAY_MARGIN * 2);
-	const parsed = Math.floor((rows * OVERLAY_MAX_HEIGHT_PERCENT) / 100);
-	return Math.max(1, Math.min(parsed, availHeight));
+	const parsed = Math.floor((rows * size.height) / 100);
+	return Math.max(1, Math.min(Math.max(6, parsed), availHeight));
 }
 
 function createMarkdownTheme(theme: Theme): MarkdownTheme {
@@ -296,7 +294,9 @@ export class BtwOverlay implements Component, Focusable {
 	private cachedContentKey: string | undefined;
 	private cachedContentLines: string[] | undefined;
 
+	private readonly size: OverlaySize;
 	constructor(options: BtwOverlayOptions) {
+		this.size = options.size ?? presets.medium;
 		this.tui = options.tui;
 		this.theme = options.theme;
 		this.keybindings = options.keybindings;
@@ -668,10 +668,7 @@ export class BtwOverlay implements Component, Focusable {
 			const raw = `${this.theme.fg("accent", `${spinner} Streaming`)}  ${this.theme.fg("dim", "Ctrl+C cancel · PgUp/PgDn scroll · Esc close")}`;
 			return truncateToWidth(raw, contentWidth, "…");
 		}
-		const raw = this.theme.fg(
-			"dim",
-			"Ctrl+P model · Shift+Tab reasoning · Esc close",
-		);
+		const raw = this.theme.fg("dim", "Ctrl+P model · Shift+Tab reasoning · Esc close");
 		return truncateToWidth(raw, contentWidth, "…");
 	}
 
@@ -716,7 +713,7 @@ export class BtwOverlay implements Component, Focusable {
 		const contentWidth = Math.max(1, innerWidth - padX * 2);
 		const border = (str: string) => this.theme.fg("borderAccent", str);
 
-		const maxHeight = resolveMaxOverlayHeight(this.tui.terminal.rows);
+		const maxHeight = resolveMaxOverlayHeight(this.tui.terminal.rows, this.size);
 		const header = buildTopBorder({
 			width: safeWidth,
 			theme: this.theme,

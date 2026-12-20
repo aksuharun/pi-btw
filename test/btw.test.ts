@@ -37,6 +37,7 @@ import {
 	type OverlayOptions,
 	type TUI,
 } from "@earendil-works/pi-tui";
+import { positions, parsePosition, parseSize } from "../src/layout.ts";
 import { getBtwCompletions, parseBtwCommand } from "../src/command.ts";
 import { buildSideRequestContext, snapshotMainContext, type MainContextSnapshot } from "../src/context.ts";
 import { SideConversation, type SideModelClient } from "../src/conversation.ts";
@@ -353,7 +354,18 @@ test("getBtwCompletions suggests resume only for single-token prefixes", () => {
 	assert.match(withPrev?.[0]?.description ?? "", /Reopen/);
 
 	const withoutPrev = getBtwCompletions({ argumentPrefix: "", hasPrevious: false });
-	assert.equal(withoutPrev?.length, 1);
+	assert.deepEqual(
+		withoutPrev?.map((c) => c.value),
+		["resume", "size", "position"],
+	);
+	assert.deepEqual(
+		getBtwCompletions({ argumentPrefix: "size m", hasPrevious: false })?.map((c) => c.value),
+		["size medium"],
+	);
+	assert.equal(
+		getBtwCompletions({ argumentPrefix: "position top-r", hasPrevious: true })?.[0]?.value,
+		"position top-right",
+	);
 	assert.match(withoutPrev?.[0]?.description ?? "", /no previous chat/);
 
 	assert.equal(getBtwCompletions({ argumentPrefix: "why", hasPrevious: true }), null);
@@ -812,7 +824,7 @@ test("BtwOverlay handles Ctrl+C states, scroll lock during streaming, and tiny t
 		capturedAt: Date.now(),
 	};
 	const conv = new SideConversation({ snapshot, client });
-	const { tui } = createMockTui({ columns: 60, rows: 18 });
+	const { tui } = createMockTui({ columns: 60, rows: 20 });
 	let closed = 0;
 
 	const overlay = new BtwOverlay({
@@ -1042,6 +1054,70 @@ async function startPiSession({
 		getActiveOverlay: () => activeOverlay,
 	};
 }
+
+test("position completions cover every quarter step plus reset", () => {
+	const names = getBtwCompletions({ argumentPrefix: "position ", hasPrevious: false })!.map((item) => item.value);
+	assert.equal(names.length, 26);
+	assert.ok(names.includes("position upper-left"));
+	assert.ok(names.includes("position lower-center"));
+	assert.ok(names.includes("position reset"));
+	assert.equal(new Set(positions.map((p) => p.point.join(","))).size, 25);
+	for (const { name, short, point } of positions) {
+		assert.deepEqual(parsePosition(name), point);
+		assert.deepEqual(parsePosition(short), point);
+	}
+	assert.deepEqual(parsePosition("cr"), [75, 50]);
+	assert.equal(getBtwCompletions({ argumentPrefix: "pos cr", hasPrevious: false })?.[0]?.value, "pos cr");
+	for (const size of ["small", "medium", "large"]) assert.deepEqual(parseSize(size[0]!), parseSize(size));
+});
+
+test("size and position persist independently without changing the side draft", async (t) => {
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tempDir, "profile-"));
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+	});
+	const options = { t, providerHandler: () => assert.fail("size must not submit a question") };
+	const { session, notifications, getActiveOverlay } = await startPiSession(options);
+	await session.prompt("/btw size");
+	assert.match(notifications.at(-1)!.message, /medium · 70 columns × 60%/);
+	const first = session.prompt("/btw");
+	await waitFor(() => !!getActiveOverlay());
+	const editor = getActiveOverlay()!.component;
+	for (const key of "draft\x1b") editor.handleInput?.(key);
+	await first;
+	await session.prompt("/btw pos tr");
+	await session.prompt("/btw position 105 5");
+	assert.equal(notifications.at(-1)?.type, "error");
+	await session.prompt("/btw size small");
+	await session.prompt("/btw size 2 101");
+	assert.equal(notifications.at(-1)?.type, "error");
+	const resumed = session.prompt("/btw resume");
+	await waitFor(() => !!getActiveOverlay());
+	const overlay = getActiveOverlay()!;
+	const layout = overlay.options?.overlayOptions as OverlayOptions;
+	assert.equal(layout.width, 60);
+	assert.equal(layout.col, "100%");
+	assert.equal(layout.row, "0%");
+	const lines = overlay.component.render(60);
+	assert.equal(lines.length, 13);
+	assert.match(lines.join("\n"), /draft/);
+	overlay.component.handleInput?.("\x1b");
+	await resumed;
+	await session.prompt("/btw size 90 75");
+	await session.prompt("/btw position 40 25");
+	const other = await startPiSession(options);
+	await other.session.prompt("/btw size");
+	assert.match(other.notifications.at(-1)!.message, /90 columns × 75%/);
+	await other.session.prompt("/btw size reset");
+	await session.prompt("/btw size");
+	assert.match(notifications.at(-1)!.message, /medium/);
+	await other.session.prompt("/btw position");
+	assert.match(other.notifications.at(-1)!.message, /horizontal 40% · vertical 25%/);
+	await other.session.prompt("/btw position reset");
+	assert.match(other.notifications.at(-1)!.message, /horizontal 50% · vertical 35%/);
+});
 
 test("unscoped cycling while streaming only changes the next side request", async () => {
 	const main = makeModel();
