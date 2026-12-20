@@ -89,7 +89,7 @@ function applyEvent({ turn, event }: TurnEvent): void {
 
 export class SideConversation {
 	readonly id = randomUUID();
-	readonly snapshot: MainContextSnapshot;
+	readonly snapshot: MainContextSnapshot | null;
 	draft = "";
 
 	private readonly client: SideModelClient;
@@ -98,7 +98,7 @@ export class SideConversation {
 	private active: AbortController | undefined;
 	private disposed = false;
 
-	constructor({ snapshot, client }: { snapshot: MainContextSnapshot; client: SideModelClient }) {
+	constructor({ snapshot, client }: { snapshot: MainContextSnapshot | null; client: SideModelClient }) {
 		this.snapshot = snapshot;
 		this.client = client;
 	}

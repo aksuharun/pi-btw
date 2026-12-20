@@ -174,7 +174,9 @@ function buildTopBorder({
 	theme,
 	modelLabel,
 	thinking,
+	fresh,
 }: {
+	fresh: boolean;
 	width: number;
 	theme: Theme;
 	modelLabel: string | undefined;
@@ -184,7 +186,7 @@ function buildTopBorder({
 	const innerWidth = Math.max(0, width - 2);
 	if (innerWidth === 0) return border("╭╮").slice(0, width);
 
-	const title = ` ${theme.bold(theme.fg("accent", "/btw"))} ${theme.fg("muted", "Side Chat")} `;
+	const title = ` ${theme.bold(theme.fg("accent", "/btw"))} ${theme.fg("muted", fresh ? "fresh" : "Side Chat")} `;
 	const status = thinking ? `${thinking} · read-only` : "read-only";
 	const labelSpace = innerWidth - visibleWidth(title) - visibleWidth(`  · ${status} `) - 3;
 	const label =
@@ -545,7 +547,7 @@ export class BtwOverlay implements Component, Focusable {
 	private computeContentKey(): string {
 		const turns = this.conversation.turns;
 		if (turns.length === 0) {
-			return `empty:${this.conversation.snapshot.messageCount}:${this.conversation.snapshot.truncated}`;
+			return "empty";
 		}
 		const spinner = this.conversation.isStreaming ? this.spinnerIndex : -1;
 		return `${spinner}|${turns
@@ -556,8 +558,9 @@ export class BtwOverlay implements Component, Focusable {
 	private welcomeLines(contentWidth: number): string[] {
 		const lines: string[] = [];
 		const snapshot = this.conversation.snapshot;
-		const contextNote =
-			snapshot.messageCount > 0
+		const contextNote = !snapshot
+			? "No main conversation or project context."
+			: snapshot.messageCount > 0
 				? `Context snapshot: ${snapshot.messageCount} ${snapshot.messageCount === 1 ? "message" : "messages"} from the main session${snapshot.truncated ? " (recent window)" : ""}.`
 				: "Main session has no messages yet.";
 
@@ -719,6 +722,7 @@ export class BtwOverlay implements Component, Focusable {
 			theme: this.theme,
 			modelLabel: this.conversation.pinnedLabel ?? this.getModelLabel(),
 			thinking: this.conversation.thinkingLevel,
+			fresh: this.conversation.snapshot === null,
 		});
 		const bottom = border("╰" + "─".repeat(innerWidth) + "╯");
 		if (this.picker)

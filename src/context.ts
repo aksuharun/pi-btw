@@ -257,7 +257,7 @@ function userMessage({ question, timestamp }: Pick<SideTurn, "question" | "times
 }
 
 interface SideRequest {
-	snapshot: MainContextSnapshot;
+	snapshot: MainContextSnapshot | null;
 	priorTurns: readonly SideTurn[];
 	question: string;
 	model: Model<Api>;
@@ -299,7 +299,7 @@ export function buildSideRequestContext(request: SideRequest): Context {
 		});
 	}
 
-	const reference = referenceText({ snapshot, budget: remaining });
+	const reference = snapshot && referenceText({ snapshot, budget: remaining });
 	const first = messages[0]!;
 	if (reference && first.role === "user" && Array.isArray(first.content)) {
 		first.content.unshift({ type: "text", text: reference });

@@ -24,10 +24,10 @@ export default function btw(pi: ExtensionAPI): void {
 		currentConversation = undefined;
 	}
 
-	function openConversation(ctx: ExtensionCommandContext): SideConversation {
+	function openConversation(ctx: ExtensionCommandContext, fresh: boolean): SideConversation {
 		resetConversation();
 		currentConversation = new SideConversation({
-			snapshot: snapshotMainContext(ctx),
+			snapshot: fresh ? null : snapshotMainContext(ctx),
 			client: createModelClient(ctx),
 		});
 		return currentConversation;
@@ -74,7 +74,7 @@ export default function btw(pi: ExtensionAPI): void {
 
 	pi.registerCommand("btw", {
 		description:
-			"Open a read-only side conversation (/btw, /btw <question>, /btw resume, /btw size, /btw position)",
+			"Open a read-only side conversation (/btw, /btw <question>, /btw fresh, /btw resume, /btw size, /btw position)",
 		getArgumentCompletions: (prefix) =>
 			getBtwCompletions({ argumentPrefix: prefix, hasPrevious: !!currentConversation }),
 		async handler(args, ctx) {
@@ -100,9 +100,11 @@ export default function btw(pi: ExtensionAPI): void {
 
 			closeOverlay();
 			const conversation =
-				parsed.action === "resume" && currentConversation ? currentConversation : openConversation(ctx);
+				parsed.action === "resume" && currentConversation
+					? currentConversation
+					: openConversation(ctx, parsed.action === "fresh");
 
-			if (parsed.action === "new" && parsed.question) {
+			if ("question" in parsed && parsed.question) {
 				void conversation.submit(parsed.question);
 			}
 

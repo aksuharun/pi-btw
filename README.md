@@ -7,12 +7,12 @@ Ask read-only, context-aware side questions in [Pi](https://pi.dev/) without int
 ## Features
 
 - Opens a floating overlay with scrollable Markdown history, streaming replies, and a multiline input box.
-- Snapshots the current Pi session context when starting a new side chat, while keeping side messages completely isolated from the main conversation.
+- Snapshots the current Pi session context by default, while keeping side messages completely isolated from the main conversation.
 - Runs independently while the main agent is streaming or executing tools.
 - Defaults to Pi's active model and uses Pi's authentication without declaring or executing tools.
 - **Ctrl+P** cycles through available scoped models in session order (all available models if unscoped). **Shift+Tab** cycles the current model's supported reasoning levels. Both follow Pi's configured shortcuts and affect only the side chat's next request, leaving the draft and any active reply intact.
 - Inside the side chat, enter `/model` to search available models. Use ↑/↓ and Enter to select, or Esc to cancel. This changes only the side chat. Select **Use main agent's model** to follow Pi's active model again.
-- `/btw resume` keeps the selection. A fresh `/btw` follows the main model again.
+- `/btw resume` keeps the selection. A new `/btw` or `/btw fresh` follows the main model again.
 - Keeps one in-memory side conversation per Pi session that you can dismiss and reopen anytime.
 
 ## Installation
@@ -31,7 +31,9 @@ If Pi is already running, run `/reload` or restart Pi. Then type `/btw` to open 
 |---|---|
 | `/btw` | Clear the previous side conversation and open an empty overlay. |
 | `/btw <question>` | Clear the previous side conversation, snapshot main context, and immediately submit `<question>`. |
-| `/btw resume` | Reopen the previous side conversation with its history and unsent draft intact (or start fresh if none exists). |
+| `/btw fresh` | Start an empty side chat without the main conversation, project instructions, or working directory. |
+| `/btw fresh <question>` | Start without inherited context and immediately submit `<question>`. |
+| `/btw resume` | Restore the previous chat, including its context mode, history, and draft. Defaults to `/btw` if none exists. |
 
 ### Overlay size
 
@@ -84,7 +86,7 @@ Size and position apply on the next open. Use `/btw resume` to keep your chat an
 
 - **Read-only:** Side requests never declare or invoke tools and cannot edit files or run commands.
 - **Isolated:** Side questions and answers are never written to Pi's session history or main context window.
-- **Privacy:** Each request sends a snapshot (including project instructions, working directory, tool arguments and results) and recent side exchanges to the currently selected provider. Switching models can send earlier data to a different provider. Direct model requests bypass main-agent context hooks, including redaction hooks. Do not use this command if you rely on those hooks to protect sensitive information.
+- **Privacy:** By default, each request sends a snapshot (including project instructions, working directory, tool arguments and results) and recent side exchanges to the currently selected provider. `/btw fresh` skips the snapshot entirely, including on follow-ups. Switching models can send earlier data to a different provider. Direct model requests bypass main-agent context hooks, including redaction hooks. Do not use this command if you rely on those hooks to protect sensitive information.
 - **Context limits:** The extension reserves reply space, drops older exchanges and shortens the snapshot as necessary. Oversized questions must be shortened.
 - **Session-scoped:** One side conversation is kept in memory per Pi session; switching sessions (`/new`, `/resume`, `/fork`), reloading, or exiting clears it and cancels any in-flight side request.
 

@@ -4,7 +4,7 @@ import { presets, describeSize, positions, type Setting } from "./layout.ts";
 
 export type ParsedBtwCommand =
 	| { action: Setting; value: string }
-	| { action: "new"; question?: string }
+	| { action: "new" | "fresh"; question?: string }
 	| { action: "resume" };
 
 /**
@@ -19,6 +19,8 @@ export function parseBtwCommand(args: string): ParsedBtwCommand {
 	if (!trimmed) {
 		return { action: "new" };
 	}
+	if (trimmed === "fresh") return { action: "fresh" };
+	if (/^fresh\s/.test(trimmed)) return { action: "fresh", question: trimmed.slice(5).trim() };
 	if (trimmed === "resume") {
 		return { action: "resume" };
 	}
@@ -66,6 +68,7 @@ export function getBtwCompletions({
 						? "Reopen the previous side conversation"
 						: "Start a side conversation (no previous chat yet)",
 				},
+				{ value: "fresh", label: "fresh", description: "Start without main conversation or project context" },
 				{ value: "size", label: "size", description: "Show or change overlay size" },
 				{ value: "position", label: "position", description: "Show or change overlay position (pos)" },
 			];

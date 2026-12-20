@@ -356,7 +356,7 @@ test("getBtwCompletions suggests resume only for single-token prefixes", () => {
 	const withoutPrev = getBtwCompletions({ argumentPrefix: "", hasPrevious: false });
 	assert.deepEqual(
 		withoutPrev?.map((c) => c.value),
-		["resume", "size", "position"],
+		["resume", "fresh", "size", "position"],
 	);
 	assert.deepEqual(
 		getBtwCompletions({ argumentPrefix: "size m", hasPrevious: false })?.map((c) => c.value),
@@ -1244,10 +1244,10 @@ test("side picker searches, cancels, resumes and resets without changing Pi's mo
 	assert.equal(calls[1]?.model.id, "btw-mock");
 	send("/model\rsmall\r\x1b");
 	await resumed;
-	const fresh = session.prompt("/btw fresh");
+	const fresh = session.prompt("/btw fresh Check default model");
 	await waitFor(() => calls.length === 3 && !!getActiveOverlay());
 	assert.equal(calls[2]?.model.id, "btw-mock");
-	assert.deepEqual(calls[2]?.userTexts, ["fresh"]);
+	assert.deepEqual(calls[2]?.userTexts, ["Check default model"]);
 	send("\x1b");
 	await fresh;
 });
@@ -1305,6 +1305,53 @@ test("shutdown aborts a live side stream and dismisses its overlay", async (t) =
 	assert.equal(getActiveOverlay(), undefined);
 	stream.end();
 	await run;
+});
+
+test("/btw fresh skips inherited context even on resume, while regular /btw restores it", async (t) => {
+	const { session, calls, getActiveOverlay } = await startPiSession({
+		t,
+		providerHandler: () => {
+			const stream = createAssistantMessageEventStream();
+			const message = makeAssistantMessage({ text: "Test reply", provider: "mock-btw", model: "btw-mock" });
+			queueMicrotask(() => {
+				stream.push({ type: "done", reason: "stop", message });
+				stream.end();
+			});
+			return stream;
+		},
+	});
+	await session.prompt("MAIN_ONLY");
+	const screen = () => getActiveOverlay()?.component.render(76).map(stripTerminalSequences).join("\n") ?? "";
+	async function open(command: string) {
+		const run = session.prompt(command);
+		await waitFor(() => !!getActiveOverlay());
+		return async () => {
+			getActiveOverlay()!.component.handleInput?.("\x1b");
+			await run;
+		};
+	}
+	let close = await open("/btw fresh");
+	assert.match(screen(), /No main conversation or project context/);
+	assert.equal(calls.length, 1);
+	await close();
+	close = await open("/btw fresh First question");
+	await waitFor(() => screen().includes("Test reply"));
+	assert.match(screen(), /fresh/);
+	assert.equal(calls[1]!.reference, "");
+	assert.deepEqual(calls[1]!.userTexts, ["First question"]);
+	await close();
+	close = await open("/btw resume");
+	assert.match(screen(), /fresh/);
+	for (const key of "Next question\r") getActiveOverlay()!.component.handleInput?.(key);
+	await waitFor(() => calls.length === 3);
+	assert.equal(calls[2]!.reference, "");
+	assert.deepEqual(calls[2]!.userTexts, ["First question", "Next question"]);
+	await close();
+	close = await open("/btw freshwater");
+	await waitFor(() => calls.length === 4);
+	assert.match(calls[3]!.reference, /MAIN_ONLY/);
+	assert.deepEqual(calls[3]!.userTexts, ["freshwater"]);
+	await close();
 });
 
 test("end-to-end: /btw, /btw <question>, /btw resume, reset, isolation, and session_shutdown", async (t) => {
