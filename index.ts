@@ -36,6 +36,7 @@ export default function btw(pi: ExtensionAPI): void {
 		return {
 			getModel: () => (activeSessionCtx ?? fallbackCtx).model,
 			getAvailable: () => (activeSessionCtx ?? fallbackCtx).modelRegistry.getAvailable(),
+			getScopedModels: () => (activeSessionCtx ?? fallbackCtx).scopedModels,
 			getThinkingLevel: () => pi.getThinkingLevel(),
 			streamSimple: (model, context, options) =>
 				(activeSessionCtx ?? fallbackCtx).modelRegistry.streamSimple(model, context, options),

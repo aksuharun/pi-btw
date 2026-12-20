@@ -1,6 +1,9 @@
+import type { ScopedModel } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import {
 	cleanupSessionResources,
+	clampThinkingLevel,
+	getSupportedThinkingLevels,
 	contentText,
 	type Api,
 	type AssistantMessageEvent,
@@ -17,6 +20,7 @@ const FAILED_QUESTION_PREVIEW = 4096;
 export interface SideModelClient {
 	getModel(): Model<Api> | undefined;
 	getAvailable?(): Model<Api>[];
+	getScopedModels?(): readonly ScopedModel[];
 	getThinkingLevel(): ModelThinkingLevel | undefined;
 	streamSimple(
 		model: Model<Api>,
@@ -103,7 +107,27 @@ export class SideConversation {
 		return this.history;
 	}
 
-	private pinned?: Pick<Model<Api>, "id" | "provider">;
+	private pinned?: Model<Api>;
+	private sideThinking?: ModelThinkingLevel;
+
+	private effectiveThinking(model: Model<Api>): ModelThinkingLevel {
+		return clampThinkingLevel(model, this.sideThinking ?? this.client.getThinkingLevel() ?? "off");
+	}
+
+	get thinkingLevel(): ModelThinkingLevel | undefined {
+		const model = this.pinned ?? this.client.getModel();
+		return model?.reasoning ? this.effectiveThinking(model) : undefined;
+	}
+
+	cycleThinking(): boolean {
+		const model = this.pinned ?? this.client.getModel();
+		if (!model?.reasoning) return false;
+		const levels = getSupportedThinkingLevels(model);
+		if (levels.length < 2) return false;
+		const index = levels.indexOf(this.effectiveThinking(model));
+		this.sideThinking = levels[(index + 1) % levels.length];
+		return true;
+	}
 
 	get pinnedLabel(): string | undefined {
 		return this.pinned && `${this.pinned.provider}/${this.pinned.id}`;
@@ -114,7 +138,30 @@ export class SideConversation {
 	}
 
 	selectModel(model?: Model<Api>): void {
-		this.pinned = model && { provider: model.provider, id: model.id };
+		this.pinned = model;
+		this.sideThinking = undefined;
+	}
+
+	private cycleChoices(): readonly ScopedModel[] {
+		const available = this.availableModels();
+		const scoped = this.client.getScopedModels?.();
+		if (!scoped?.length) return available.map((model) => ({ model }));
+		// Keep the session's order. An unavailable scope must not silently select a different provider.
+		return scoped.filter(({ model }) => available.some((m) => m.provider === model.provider && m.id === model.id));
+	}
+
+	cycleModel(direction: 1 | -1): boolean {
+		const choices = this.cycleChoices();
+		if (!choices.length) return false;
+		const current = this.pinned ?? this.client.getModel();
+		const index = choices.findIndex(
+			({ model }) => model.provider === current?.provider && model.id === current.id,
+		);
+		const start = index < 0 && direction < 0 ? 0 : index;
+		const next = choices[(start + direction + choices.length) % choices.length]!;
+		this.selectModel(next.model);
+		this.sideThinking = next.thinkingLevel;
+		return true;
 	}
 
 	private resolveModel(): Model<Api> | undefined {
@@ -152,7 +199,7 @@ export class SideConversation {
 			timestamp: turn.timestamp,
 			model,
 		});
-		const level = this.client.getThinkingLevel();
+		const level = this.effectiveThinking(model);
 		return this.client.streamSimple(model, context, {
 			signal,
 			sessionId: this.id,

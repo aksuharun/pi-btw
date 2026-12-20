@@ -30,8 +30,8 @@ import {
 import {
 	CURSOR_MARKER,
 	KeybindingsManager as TuiKeybindingsManager,
-	stripTerminalSequences,
 	TUI_KEYBINDINGS,
+	stripTerminalSequences,
 	visibleWidth,
 	type Component,
 	type OverlayOptions,
@@ -112,10 +112,13 @@ function createMockTui({ columns = 80, rows = 30 } = {}) {
 }
 
 function createMockKeybindings(): KeybindingsManager {
-	const tuiKb = new TuiKeybindingsManager(TUI_KEYBINDINGS);
-	return {
-		matches: (data: string, action: string) => tuiKb.matches(data, action as never),
-	} as unknown as KeybindingsManager;
+	const tuiKb = new TuiKeybindingsManager({
+		...TUI_KEYBINDINGS,
+		"app.thinking.cycle": { defaultKeys: "shift+tab" },
+		"app.model.cycleForward": { defaultKeys: "ctrl+p" },
+		"app.model.cycleBackward": { defaultKeys: "shift+ctrl+p" },
+	});
+	return { matches: (data: string, action: string) => tuiKb.matches(data, action as never) } as KeybindingsManager;
 }
 
 function deferred<T = void>() {
@@ -948,7 +951,12 @@ async function startPiSession({
 				},
 			},
 		},
-		getModels: () => [testModel, { ...testModel, id: "small", contextWindow: 8192 }],
+		getModels: () => [
+			testModel,
+			{ ...testModel, id: "other" },
+			{ ...testModel, id: "small", contextWindow: 8192 },
+			{ ...testModel, id: "third" },
+		],
 		stream: recordCall,
 		streamSimple: recordCall,
 	};
@@ -1034,6 +1042,92 @@ async function startPiSession({
 		getActiveOverlay: () => activeOverlay,
 	};
 }
+
+test("unscoped cycling while streaming only changes the next side request", async () => {
+	const main = makeModel();
+	const second = makeModel({ id: "second" });
+	const active = createAssistantMessageEventStream();
+	const requested: string[] = [];
+	const conv = new SideConversation({
+		snapshot: blankSnapshot,
+		client: {
+			getModel: () => main,
+			getAvailable: () => [main, second],
+			getScopedModels: () => [],
+			getThinkingLevel: () => undefined,
+			streamSimple: (model) => {
+				requested.push(model.id);
+				if (requested.length === 1) return active;
+				const next = createAssistantMessageEventStream();
+				next.push({
+					type: "done",
+					reason: "stop",
+					message: makeAssistantMessage({ text: "second answer", model: model.id }),
+				});
+				return next;
+			},
+		},
+	});
+	const initial = conv.submit("first");
+	conv.cycleModel(1);
+	assert.equal(conv.isStreaming, true);
+	active.push({ type: "done", reason: "stop", message: makeAssistantMessage({ text: "first answer" }) });
+	assert.equal((await initial)?.status, "complete");
+	await conv.submit("second");
+	assert.deepEqual(requested, [main.id, second.id]);
+	conv.dispose();
+});
+
+test("Ctrl+P cycles scoped models and Shift+Tab changes only side reasoning", async (t) => {
+	const { session, calls, getActiveOverlay } = await startPiSession({
+		t,
+		providerHandler: ({ model }) => {
+			const stream = createAssistantMessageEventStream();
+			stream.push({
+				type: "done",
+				reason: "stop",
+				message: makeAssistantMessage({ text: "answered", model: model.id, provider: model.provider }),
+			});
+			return stream;
+		},
+	});
+	const main = session.model!;
+	const small = session.modelRuntime.getModel("mock-btw", "small")!;
+	const third = session.modelRuntime.getModel("mock-btw", "third")!;
+	const missing = { ...main, id: "unavailable" };
+	session.setScopedModels([main, missing, third, small].map((model) => ({ model })));
+	const run = session.prompt("/btw");
+	await waitFor(() => !!getActiveOverlay());
+	const editor = getActiveOverlay()!.component;
+	const key = (input: string) => editor.handleInput?.(input);
+	const view = () => editor.render(80).join("\n");
+	for (const ch of "draft") key(ch);
+	key("\x10");
+	assert.match(view(), /mock-btw\/third/);
+	key("\x10");
+	assert.match(view(), /mock-btw\/small/);
+	key("\x10");
+	assert.match(view(), /mock-btw\/btw-mock/);
+	session.setScopedModels([{ model: missing }]);
+	key("\x10");
+	assert.match(view(), /No available models/);
+	const originalThinking = session.thinkingLevel;
+	session.setScopedModels([{ model: small, thinkingLevel: "low" }, { model: third }]);
+	key("\x10");
+	assert.match(view(), /mock-btw\/small · low/);
+	key("\x1b[Z");
+	assert.match(view(), /mock-btw\/small · medium/);
+	assert.equal(session.thinkingLevel, originalThinking);
+	assert.equal(calls.length, 0);
+	key("\r");
+	await waitFor(() => view().includes("answered"));
+	assert.equal(calls[0]?.model.id, "small");
+	assert.deepEqual(calls[0]?.userTexts, ["draft"]);
+	assert.equal((calls[0]?.options as ModelsSimpleStreamOptions)?.reasoning, "medium");
+	assert.equal(session.model?.id, main.id);
+	key("\x1b");
+	await run;
+});
 
 test("side picker searches, cancels, resumes and resets without changing Pi's model", async (t) => {
 	const { session, calls, getActiveOverlay } = await startPiSession({

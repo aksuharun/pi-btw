@@ -175,22 +175,25 @@ function buildTopBorder({
 	width,
 	theme,
 	modelLabel,
+	thinking,
 }: {
 	width: number;
 	theme: Theme;
 	modelLabel: string | undefined;
+	thinking: string | undefined;
 }): string {
 	const border = (str: string) => theme.fg("borderAccent", str);
 	const innerWidth = Math.max(0, width - 2);
 	if (innerWidth === 0) return border("╭╮").slice(0, width);
 
 	const title = ` ${theme.bold(theme.fg("accent", "/btw"))} ${theme.fg("muted", "Side Chat")} `;
-	const labelSpace = innerWidth - visibleWidth(title) - visibleWidth("  · read-only ") - 3;
+	const status = thinking ? `${thinking} · read-only` : "read-only";
+	const labelSpace = innerWidth - visibleWidth(title) - visibleWidth(`  · ${status} `) - 3;
 	const label =
 		modelLabel && labelSpace >= 6
 			? truncateToWidth(terminalText(modelLabel).replace(/[\n\t]/g, " "), labelSpace, "…")
 			: "";
-	const rightRaw = label ? ` ${label} · read-only ` : " read-only ";
+	const rightRaw = label ? ` ${label} · ${status} ` : ` ${status} `;
 	const right = theme.fg("dim", rightRaw);
 
 	const titleWidth = visibleWidth(title);
@@ -410,6 +413,18 @@ export class BtwOverlay implements Component, Focusable {
 		this.tui.requestRender();
 	}
 
+	private cycleNotice = "";
+
+	private handleModelCycle(data: string): boolean {
+		const forward = this.keybindings.matches(data, "app.model.cycleForward");
+		if (!forward && !this.keybindings.matches(data, "app.model.cycleBackward")) return false;
+		this.cycleNotice = this.conversation.cycleModel(forward ? 1 : -1)
+			? ""
+			: "No available models in scope · /model to select";
+		this.tui.requestRender();
+		return true;
+	}
+
 	private dismiss(): void {
 		this.conversation.draft = this.editor.getExpandedText();
 		this.done();
@@ -441,6 +456,13 @@ export class BtwOverlay implements Component, Focusable {
 			return;
 		}
 
+		this.cycleNotice = "";
+		if (this.keybindings.matches(data, "app.thinking.cycle")) {
+			if (!this.conversation.cycleThinking()) this.cycleNotice = "No other reasoning levels for this model";
+			this.tui.requestRender();
+			return;
+		}
+		if (this.handleModelCycle(data)) return;
 		if (this.handleScroll(data)) return;
 		this.editor.handleInput(data);
 		this.tui.requestRender();
@@ -640,6 +662,7 @@ export class BtwOverlay implements Component, Focusable {
 	}
 
 	private renderFooterText(contentWidth: number): string {
+		if (this.cycleNotice) return truncateToWidth(this.theme.fg("warning", this.cycleNotice), contentWidth, "…");
 		if (this.conversation.isStreaming) {
 			const spinner = SPINNER_FRAMES[this.spinnerIndex]!;
 			const raw = `${this.theme.fg("accent", `${spinner} Streaming`)}  ${this.theme.fg("dim", "Ctrl+C cancel · PgUp/PgDn scroll · Esc close")}`;
@@ -647,7 +670,7 @@ export class BtwOverlay implements Component, Focusable {
 		}
 		const raw = this.theme.fg(
 			"dim",
-			"Enter send · /model switch · Shift+Enter newline · PgUp/PgDn scroll · Esc close",
+			"Ctrl+P model · Shift+Tab reasoning · /model · Shift+Enter newline · Esc close",
 		);
 		return truncateToWidth(raw, contentWidth, "…");
 	}
@@ -698,6 +721,7 @@ export class BtwOverlay implements Component, Focusable {
 			width: safeWidth,
 			theme: this.theme,
 			modelLabel: this.conversation.pinnedLabel ?? this.getModelLabel(),
+			thinking: this.conversation.thinkingLevel,
 		});
 		const bottom = border("╰" + "─".repeat(innerWidth) + "╯");
 		if (this.picker)
