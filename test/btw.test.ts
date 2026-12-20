@@ -1035,6 +1035,53 @@ async function startPiSession({
 	};
 }
 
+test("side picker searches, cancels, resumes and resets without changing Pi's model", async (t) => {
+	const { session, calls, getActiveOverlay } = await startPiSession({
+		t,
+		providerHandler: ({ model }) => {
+			const stream = createAssistantMessageEventStream();
+			stream.push({
+				type: "done",
+				reason: "stop",
+				message: makeAssistantMessage({ text: "answered", model: model.id, provider: model.provider }),
+			});
+			return stream;
+		},
+	});
+	const send = (text: string) => {
+		for (const ch of text) getActiveOverlay()!.component.handleInput?.(ch);
+	};
+	const view = () => getActiveOverlay()!.component.render(80).join("\n");
+	const first = session.prompt("/btw");
+	await waitFor(() => !!getActiveOverlay());
+	send("/model\rsmall\r");
+	assert.match(view(), /mock-btw\/small/);
+	send("/model\rzzz\r");
+	assert.match(view(), /No matching models/);
+	send("\x1b");
+	assert.match(view(), /mock-btw\/small/);
+	assert.equal(calls.length, 0);
+	send("\x1b");
+	await first;
+	const resumed = session.prompt("/btw resume");
+	await waitFor(() => !!getActiveOverlay());
+	send("pinned\r");
+	await waitFor(() => view().includes("answered"));
+	assert.equal(session.model?.id, "btw-mock");
+	assert.equal(calls[0]?.model.id, "small");
+	send("/model\rmain\rdefault\r");
+	await waitFor(() => view().split("answered").length === 3);
+	assert.equal(calls[1]?.model.id, "btw-mock");
+	send("/model\rsmall\r\x1b");
+	await resumed;
+	const fresh = session.prompt("/btw fresh");
+	await waitFor(() => calls.length === 3 && !!getActiveOverlay());
+	assert.equal(calls[2]?.model.id, "btw-mock");
+	assert.deepEqual(calls[2]?.userTexts, ["fresh"]);
+	send("\x1b");
+	await fresh;
+});
+
 test("resume after model and auth switch recalculates Pi output allowance with real provider context", async (t) => {
 	let key = "first-key";
 	const { session, calls, getActiveOverlay } = await startPiSession({

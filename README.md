@@ -7,7 +7,9 @@ Ask read-only, context-aware side questions in [Pi](https://pi.dev/) without int
 - Opens a floating overlay with scrollable Markdown history, streaming replies, and a multiline input box.
 - Snapshots the current Pi session context when starting a new side chat, while keeping side messages completely isolated from the main conversation.
 - Runs independently while the main agent is streaming or executing tools.
-- Reuses Pi's active model and authentication without declaring or executing tools.
+- Defaults to Pi's active model and uses Pi's authentication without declaring or executing tools.
+- Inside the side chat, enter `/model` to search available models. Use ↑/↓ and Enter to select, or Esc to cancel. This changes only the side chat. Select **Use main agent's model** to follow Pi's active model again.
+- `/btw resume` keeps the selection. A fresh `/btw` follows the main model again.
 - Keeps one in-memory side conversation per Pi session that you can dismiss and reopen anytime.
 
 ## Installation

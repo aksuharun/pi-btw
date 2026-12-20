@@ -35,6 +35,7 @@ export default function btw(pi: ExtensionAPI): void {
 	function createModelClient(fallbackCtx: ExtensionCommandContext): SideModelClient {
 		return {
 			getModel: () => (activeSessionCtx ?? fallbackCtx).model,
+			getAvailable: () => (activeSessionCtx ?? fallbackCtx).modelRegistry.getAvailable(),
 			getThinkingLevel: () => pi.getThinkingLevel(),
 			streamSimple: (model, context, options) =>
 				(activeSessionCtx ?? fallbackCtx).modelRegistry.streamSimple(model, context, options),

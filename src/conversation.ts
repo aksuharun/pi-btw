@@ -16,6 +16,7 @@ const FAILED_QUESTION_PREVIEW = 4096;
 
 export interface SideModelClient {
 	getModel(): Model<Api> | undefined;
+	getAvailable?(): Model<Api>[];
 	getThinkingLevel(): ModelThinkingLevel | undefined;
 	streamSimple(
 		model: Model<Api>,
@@ -102,6 +103,28 @@ export class SideConversation {
 		return this.history;
 	}
 
+	private pinned?: Pick<Model<Api>, "id" | "provider">;
+
+	get pinnedLabel(): string | undefined {
+		return this.pinned && `${this.pinned.provider}/${this.pinned.id}`;
+	}
+
+	availableModels(): Model<Api>[] {
+		return this.client.getAvailable?.() ?? [];
+	}
+
+	selectModel(model?: Model<Api>): void {
+		this.pinned = model && { provider: model.provider, id: model.id };
+	}
+
+	private resolveModel(): Model<Api> | undefined {
+		const pinned = this.pinned;
+		if (!pinned) return this.client.getModel();
+		const selected = this.availableModels().find((m) => m.provider === pinned.provider && m.id === pinned.id);
+		if (!selected) throw new Error("Side model unavailable. Choose another with /model.");
+		return selected;
+	}
+
 	get isStreaming(): boolean {
 		return !!this.active;
 	}
@@ -120,7 +143,7 @@ export class SideConversation {
 	}
 
 	private request({ turn, signal }: { turn: SideTurn; signal: AbortSignal }): AssistantMessageEventStream {
-		const model = this.client.getModel();
+		const model = this.resolveModel();
 		if (!model) throw new Error("No model selected. Choose a model with /model first.");
 		const context = buildSideRequestContext({
 			snapshot: this.snapshot,
