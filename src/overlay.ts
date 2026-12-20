@@ -670,7 +670,7 @@ export class BtwOverlay implements Component, Focusable {
 		}
 		const raw = this.theme.fg(
 			"dim",
-			"Ctrl+P model · Shift+Tab reasoning · /model · Shift+Enter newline · Esc close",
+			"Ctrl+P model · Shift+Tab reasoning · Esc close",
 		);
 		return truncateToWidth(raw, contentWidth, "…");
 	}
