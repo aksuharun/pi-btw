@@ -19,19 +19,11 @@ Ask read-only, context-aware side questions in [Pi](https://pi.dev/) without int
 
 Requires Pi 1.10.0 or newer.
 
-Try locally without installing:
-
 ```sh
-pi -e ./pi-btw
+pi install git:github.com/aksuharun/pi-btw
 ```
 
-Or install from a local path or Git repository:
-
-```sh
-pi install /path/to/pi-btw
-```
-
-Restart Pi or run `/reload`. No `npm install` is required to use the extension in Pi.
+If Pi is already running, run `/reload` or restart Pi. Then type `/btw` to open the side chat.
 
 ## Usage
 
