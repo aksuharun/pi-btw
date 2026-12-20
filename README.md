@@ -2,6 +2,8 @@
 
 Ask read-only, context-aware side questions in [Pi](https://pi.dev/) without interrupting the main agent or polluting the main conversation history.
 
+![Pi’s /btw side chat using Gemini Neon over a main conversation with GPT-6 Luna](docs/side-chat.png)
+
 ## Features
 
 - Opens a floating overlay with scrollable Markdown history, streaming replies, and a multiline input box.
