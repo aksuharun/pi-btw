@@ -24,9 +24,11 @@ Requires Pi 1.10.0 or newer.
 pi install git:github.com/aksuharun/pi-btw
 ```
 
-If Pi is already running, run `/reload` or restart Pi. Then type `/btw` to open the side chat.
+If Pi is already running, run `/reload` or restart Pi. Then type `/btw` (or `/side`) to open the side chat.
 
 ## Usage
+
+`/side` is an alias for `/btw` and supports every subcommand and option below.
 
 | Command | Behavior |
 |---|---|

@@ -136,111 +136,121 @@ export default function btw(pi: ExtensionAPI): void {
 		currentSessionId = undefined;
 	});
 
+	const getArgumentCompletions = (prefix: string) =>
+		getBtwCompletions({ argumentPrefix: prefix, hasPrevious: !!currentConversation });
+
+	async function handleCommand(args: string, ctx: ExtensionCommandContext, command: "/btw" | "/side"): Promise<void> {
+		if (shutDown) return;
+		activeSessionCtx = ctx;
+		currentSessionId = ctx.sessionManager.getSessionId();
+
+		if (ctx.mode !== "tui" || !ctx.hasUI) {
+			ctx.ui.notify(`Side chat (${command}) requires interactive TUI mode.`, "warning");
+			return;
+		}
+
+		const parsed = parseBtwCommand(args);
+		if (parsed.action === "size" || parsed.action === "position") {
+			try {
+				ctx.ui.notify("Side chat: " + configureLayout(parsed.action, parsed.value, command), "info");
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : "Cannot save side chat layout", "error");
+			}
+			return;
+		}
+		if (parsed.action === "resume" && activeOverlay?.handle) {
+			const currentFocus = focusedComponent(activeOverlay.tui);
+			if (currentFocus !== undefined && !activeOverlay.handle.isFocused()) {
+				activeOverlay.hostFocus = currentFocus;
+			}
+			if (activeOverlay.handle.isHidden()) {
+				activeOverlay.handle.setHidden(false);
+			}
+			activeOverlay.handle.focus();
+			return;
+		}
+		const layout = loadLayout();
+
+		closeOverlay();
+		const conversation =
+			parsed.action === "resume" && currentConversation
+				? currentConversation
+				: openConversation(ctx, parsed.action === "fresh");
+
+		if ("question" in parsed && parsed.question) {
+			void conversation.submit(parsed.question);
+		}
+
+		let entry: ActiveOverlay | undefined;
+		let settleMounted: (() => void) | undefined;
+		const mounted = new Promise<void>((resolve) => {
+			settleMounted = resolve;
+		});
+
+		void ctx.ui
+			.custom<void>(
+				(tui, theme, keybindings, done) => {
+					const finish = () => {
+						if (entry) detachOverlay(entry);
+						done();
+					};
+					const current: ActiveOverlay = {
+						close: finish,
+						tui,
+						hostFocus: focusedComponent(tui),
+					};
+					entry = current;
+					activeOverlay = current;
+					return new BtwOverlay({
+						tui,
+						theme,
+						keybindings,
+						conversation,
+						size: layout.size,
+						focusShortcut,
+						getModelLabel: () => (activeSessionCtx ?? ctx).model?.id,
+						done: finish,
+						onDispose: () => detachOverlay(current),
+					});
+				},
+				{
+					overlay: true,
+					overlayOptions: overlayOptions(layout),
+					onHandle: (handle) => {
+						if (!entry || activeOverlay !== entry) {
+							handle.hide();
+							settleMounted?.();
+							return;
+						}
+						entry.handle = handle;
+						entry.removeInputListener = attachFocusToggle({ ctx, entry, shortcut: focusShortcut });
+						settleMounted?.();
+					},
+				},
+			)
+			.catch((error) => {
+				if (!shutDown) {
+					ctx.ui.notify(error instanceof Error ? error.message : "Failed to open side chat", "error");
+				}
+			})
+			.finally(() => {
+				if (entry) detachOverlay(entry);
+				settleMounted?.();
+			});
+
+		await mounted;
+	}
+
 	pi.registerCommand("btw", {
 		description:
 			"Open a read-only side conversation (/btw, /btw <question>, /btw fresh, /btw resume, /btw size, /btw position)",
-		getArgumentCompletions: (prefix) =>
-			getBtwCompletions({ argumentPrefix: prefix, hasPrevious: !!currentConversation }),
-		async handler(args, ctx) {
-			if (shutDown) return;
-			activeSessionCtx = ctx;
-			currentSessionId = ctx.sessionManager.getSessionId();
+		getArgumentCompletions,
+		handler: (args, ctx) => handleCommand(args, ctx, "/btw"),
+	});
 
-			if (ctx.mode !== "tui" || !ctx.hasUI) {
-				ctx.ui.notify("Side chat (/btw) requires interactive TUI mode.", "warning");
-				return;
-			}
-
-			const parsed = parseBtwCommand(args);
-			if (parsed.action === "size" || parsed.action === "position") {
-				try {
-					ctx.ui.notify("Side chat: " + configureLayout(parsed.action, parsed.value), "info");
-				} catch (error) {
-					ctx.ui.notify(error instanceof Error ? error.message : "Cannot save side chat layout", "error");
-				}
-				return;
-			}
-			if (parsed.action === "resume" && activeOverlay?.handle) {
-				const currentFocus = focusedComponent(activeOverlay.tui);
-				if (currentFocus !== undefined && !activeOverlay.handle.isFocused()) {
-					activeOverlay.hostFocus = currentFocus;
-				}
-				if (activeOverlay.handle.isHidden()) {
-					activeOverlay.handle.setHidden(false);
-				}
-				activeOverlay.handle.focus();
-				return;
-			}
-			const layout = loadLayout();
-
-			closeOverlay();
-			const conversation =
-				parsed.action === "resume" && currentConversation
-					? currentConversation
-					: openConversation(ctx, parsed.action === "fresh");
-
-			if ("question" in parsed && parsed.question) {
-				void conversation.submit(parsed.question);
-			}
-
-			let entry: ActiveOverlay | undefined;
-			let settleMounted: (() => void) | undefined;
-			const mounted = new Promise<void>((resolve) => {
-				settleMounted = resolve;
-			});
-
-			void ctx.ui
-				.custom<void>(
-					(tui, theme, keybindings, done) => {
-						const finish = () => {
-							if (entry) detachOverlay(entry);
-							done();
-						};
-						const current: ActiveOverlay = {
-							close: finish,
-							tui,
-							hostFocus: focusedComponent(tui),
-						};
-						entry = current;
-						activeOverlay = current;
-						return new BtwOverlay({
-							tui,
-							theme,
-							keybindings,
-							conversation,
-							size: layout.size,
-							focusShortcut,
-							getModelLabel: () => (activeSessionCtx ?? ctx).model?.id,
-							done: finish,
-							onDispose: () => detachOverlay(current),
-						});
-					},
-					{
-						overlay: true,
-						overlayOptions: overlayOptions(layout),
-						onHandle: (handle) => {
-							if (!entry || activeOverlay !== entry) {
-								handle.hide();
-								settleMounted?.();
-								return;
-							}
-							entry.handle = handle;
-							entry.removeInputListener = attachFocusToggle({ ctx, entry, shortcut: focusShortcut });
-							settleMounted?.();
-						},
-					},
-				)
-				.catch((error) => {
-					if (!shutDown) {
-						ctx.ui.notify(error instanceof Error ? error.message : "Failed to open side chat", "error");
-					}
-				})
-				.finally(() => {
-					if (entry) detachOverlay(entry);
-					settleMounted?.();
-				});
-
-			await mounted;
-		},
+	pi.registerCommand("side", {
+		description: "Alias for /btw — open a read-only side conversation",
+		getArgumentCompletions,
+		handler: (args, ctx) => handleCommand(args, ctx, "/side"),
 	});
 }

@@ -85,14 +85,16 @@ export function loadLayout() {
 	};
 }
 
-export function configureLayout(setting: Setting, value: string): string {
+export function configureLayout(setting: Setting, value: string, command = "/btw"): string {
 	if (value === "reset") rmSync(pathFor(setting), { force: true });
 	else if (value) {
 		if (setting === "size" && !parseSize(value))
-			throw new Error("Use /btw size small|medium|large|reset or /btw size <columns: 50–500> <height: 30–100%>.");
+			throw new Error(
+				`Use ${command} size small|medium|large|reset or ${command} size <columns: 50–500> <height: 30–100%>.`,
+			);
 		if (setting === "position" && !parsePosition(value))
 			throw new Error(
-				"Use /btw position <preset>, reset, or two percentages from 0 to 100 (horizontal then vertical).",
+				`Use ${command} position <preset>, reset, or two percentages from 0 to 100 (horizontal then vertical).`,
 			);
 		mkdirSync(getAgentDir(), { recursive: true });
 		writeFileSync(pathFor(setting), value.replace(/\s+/g, " ") + "\n", { mode: 0o600 });

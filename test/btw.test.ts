@@ -2160,3 +2160,144 @@ test("focus toggle respects /btw commands while unfocused, does not steal dialog
 	assert.equal(getTerminalInputListenerCount(), 0);
 });
 
+// ============================================================================
+// 7. /side alias
+// ============================================================================
+
+test("/side alias shares completions, conversation state, layout, focus, and non-TUI handling with /btw", async (t) => {
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tempDir, "side-profile-"));
+	t.after(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	});
+
+	let sideReplyCounter = 0;
+	const {
+		session,
+		calls,
+		notifications,
+		mainEditor,
+		sendTerminalInput,
+		getFocusedComponent,
+		getActiveOverlay,
+	} = await startPiSession({
+		t,
+		providerHandler: (call) => {
+			const stream = createAssistantMessageEventStream();
+			const isSide = call.options?.disableContinuation === true;
+			const text = isSide ? `Side reply #${++sideReplyCounter}` : "Main reply about Redis";
+			const msg = makeAssistantMessage({ text, provider: "mock-btw", model: "btw-mock" });
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: msg });
+				stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: msg });
+				stream.push({ type: "done", reason: "stop", message: msg });
+				stream.end();
+			});
+			return stream;
+		},
+	});
+
+	const btwCmd = session.extensionRunner.getCommand("btw");
+	const sideCmd = session.extensionRunner.getCommand("side");
+	assert.ok(btwCmd, "/btw command must be registered");
+	assert.ok(sideCmd, "/side command must be registered");
+	assert.match(sideCmd.description ?? "", /\/btw/);
+
+	// Completions match before any conversation exists.
+	for (const prefix of ["", "re", "size ", "size m", "pos tr", "position top-r", "why"]) {
+		assert.deepEqual(
+			await sideCmd.getArgumentCompletions?.(prefix),
+			await btwCmd.getArgumentCompletions?.(prefix),
+			`completions should match for prefix ${JSON.stringify(prefix)}`,
+		);
+	}
+
+	await session.prompt("We use Redis for caching.");
+	const mainEntriesBefore = session.sessionManager.getEntries().length;
+
+	// /side <question> snapshots main context and submits, staying isolated from main session.
+	await session.prompt("/side Why Redis?");
+	await waitFor(() => !!getActiveOverlay()?.component.render(76).join("\n").includes("Side reply #1"));
+	assert.match(calls[1]!.reference, /We use Redis for caching\./);
+	assert.deepEqual(calls[1]!.userTexts, ["Why Redis?"]);
+
+	// Completions dynamically reflect hasPrevious=true on both commands.
+	assert.deepEqual(
+		await sideCmd.getArgumentCompletions?.("re"),
+		await btwCmd.getArgumentCompletions?.("re"),
+	);
+	assert.match((await sideCmd.getArgumentCompletions?.("re"))?.[0]?.description ?? "", /Reopen/);
+
+	// Unfocus overlay, then /side resume refocuses the existing overlay without recreating it.
+	const existingOverlay = getActiveOverlay()!.component;
+	const togglePress = getFocusShortcut().key === "f6" ? "\x1b[17~" : "\x1b/";
+	assert.equal(sendTerminalInput(togglePress).consumed, true);
+	assert.equal(getFocusedComponent(), mainEditor);
+	await session.prompt("/side resume");
+	assert.equal(getActiveOverlay()?.component, existingOverlay);
+	assert.equal(getActiveOverlay()?.handle.isFocused(), true);
+
+	// Close with Esc and resume via /btw resume to verify shared conversation state.
+	sendTerminalInput("\x1b");
+	assert.equal(getActiveOverlay(), undefined);
+
+	await session.prompt("/btw resume");
+	assert.ok(getActiveOverlay());
+	const resumedViaBtw = getActiveOverlay()!.component.render(76).map(stripTerminalSequences).join("\n");
+	assert.match(resumedViaBtw, /Why Redis\?/);
+	assert.match(resumedViaBtw, /Side reply #1/);
+	sendTerminalInput("\x1b");
+
+	// Start via /btw and resume via /side resume.
+	await session.prompt("/btw Follow-up topic");
+	await waitFor(() => !!getActiveOverlay()?.component.render(76).join("\n").includes("Side reply #2"));
+	sendTerminalInput("\x1b");
+
+	await session.prompt("/side resume");
+	const resumedViaSide = getActiveOverlay()!.component.render(76).map(stripTerminalSequences).join("\n");
+	assert.match(resumedViaSide, /Follow-up topic/);
+	assert.match(resumedViaSide, /Side reply #2/);
+	sendTerminalInput("\x1b");
+
+	// /side fresh skips inherited context.
+	await session.prompt("/side fresh Clean question");
+	await waitFor(() => !!getActiveOverlay()?.component.render(76).join("\n").includes("Side reply #3"));
+	assert.equal(calls[3]!.reference, "");
+	assert.deepEqual(calls[3]!.userTexts, ["Clean question"]);
+	sendTerminalInput("\x1b");
+
+	// /side size and /side pos share persistent layout with /btw and use /side in error messages.
+	await session.prompt("/side size large");
+	assert.match(notifications.at(-1)!.message, /large · 100 columns × 80%/);
+	await session.prompt("/btw size");
+	assert.match(notifications.at(-1)!.message, /large · 100 columns × 80%/);
+
+	await session.prompt("/side pos br");
+	assert.match(notifications.at(-1)!.message, /bottom-right/);
+	await session.prompt("/btw position");
+	assert.match(notifications.at(-1)!.message, /bottom-right/);
+
+	await session.prompt("/side size 2 101");
+	assert.equal(notifications.at(-1)?.type, "error");
+	assert.match(notifications.at(-1)!.message, /Use \/side size/);
+
+	await session.prompt("/side position 105 5");
+	assert.equal(notifications.at(-1)?.type, "error");
+	assert.match(notifications.at(-1)!.message, /Use \/side position/);
+
+	// Main session remains completely untouched.
+	assert.equal(session.sessionManager.getEntries().length, mainEntriesBefore);
+
+	// Non-TUI mode warns cleanly with /side.
+	const rpcSession = await startPiSession({
+		t,
+		providerHandler: () => createAssistantMessageEventStream(),
+		mode: "rpc",
+	});
+	await rpcSession.session.prompt("/side hello");
+	assert.equal(rpcSession.notifications.length, 1);
+	assert.equal(rpcSession.notifications[0]?.type, "warning");
+	assert.match(rpcSession.notifications[0]?.message ?? "", /Side chat \(\/side\) requires interactive TUI mode/);
+});
+
