@@ -411,7 +411,7 @@ test("getBtwCompletions suggests subcommands and clear all", () => {
 	const withoutPrev = getBtwCompletions({ argumentPrefix: "", hasPrevious: false });
 	assert.deepEqual(
 		withoutPrev?.map((c) => c.value),
-		["resume", "fresh", "save", "history", "copy", "clear", "size", "position"],
+		["resume", "fresh", "save", "history", "compact", "inject", "summarize", "copy", "clear", "size", "position"],
 	);
 	assert.deepEqual(
 		getBtwCompletions({ argumentPrefix: "clear ", hasPrevious: false })?.map((c) => c.value),
@@ -1473,6 +1473,43 @@ test("shutdown aborts a live side stream and dismisses its overlay", async (t) =
 	assert.equal(getActiveOverlay(), undefined);
 	stream.end();
 	await run;
+});
+
+test("compact preserves the transcript and handoffs wait for the next main prompt", async (t) => {
+	const { session, calls, notifications, getActiveOverlay } = await startPiSession({
+		t,
+		providerHandler: (call) => {
+			const stream = createAssistantMessageEventStream();
+			const text = call.userTexts.at(-1)?.startsWith("Write a concise") ? "Decision summary" : "Original answer";
+			const message = makeAssistantMessage({ text, provider: "mock-btw", model: "btw-mock" });
+			queueMicrotask(() => {
+				stream.push({ type: "done", reason: "stop", message });
+				stream.end();
+			});
+			return stream;
+		},
+	});
+	await session.prompt("/side inject");
+	assert.equal(notifications.at(-1)?.type, "warning");
+	await session.prompt("/btw fresh Original question");
+	const screen = () => getActiveOverlay()?.component.render(76).map(stripTerminalSequences).join("\n") ?? "";
+	await waitFor(() => screen().includes("Original answer"));
+	await session.prompt("/side compact");
+	assert.match(notifications.at(-1)!.message, /compacted/);
+	assert.match(screen(), /Original question/);
+	assert.match(calls[1]!.userTexts[0]!, /Original answer/);
+	await session.prompt("/btw inject");
+	await session.prompt("/side summarize");
+	assert.equal(calls.length, 2);
+	for (const key of "Follow up\r") getActiveOverlay()!.component.handleInput?.(key);
+	await waitFor(() => calls.length === 3);
+	assert.deepEqual(calls[2]!.userTexts, ["Follow up"]);
+	assert.match(calls[2]!.reference, /Decision summary/);
+	getActiveOverlay()!.component.handleInput?.("\x1b");
+	await session.prompt("Continue");
+	const main = calls[3]!.userTexts.join("\n");
+	assert.match(main, /Side chat transcript[\s\S]*Original question[\s\S]*Original answer/);
+	assert.match(main, /Side chat summary[\s\S]*Decision summary/);
 });
 
 test("/btw fresh skips inherited context even on resume, while regular /btw restores it", async (t) => {

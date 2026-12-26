@@ -5,7 +5,7 @@ import { presets, describeSize, positions, type Setting } from "./layout.ts";
 export type ParsedBtwCommand =
 	| { action: Setting; value: string }
 	| { action: "new" | "fresh"; question?: string }
-	| { action: "resume" }
+	| { action: "resume" | "compact" | "inject" | "summarize" }
 	| { action: "save"; title?: string }
 	| { action: "history" }
 	| { action: "copy"; all: boolean }
@@ -30,8 +30,8 @@ export function parseBtwCommand(args: string): ParsedBtwCommand {
 	}
 	if (trimmed === "fresh") return { action: "fresh" };
 	if (/^fresh\s/.test(trimmed)) return { action: "fresh", question: trimmed.slice(5).trim() };
-	if (trimmed === "resume") {
-		return { action: "resume" };
+	if (trimmed === "resume" || trimmed === "compact" || trimmed === "inject" || trimmed === "summarize") {
+		return { action: trimmed };
 	}
 	if (trimmed === "save") return { action: "save" };
 	if (/^save\s/.test(trimmed)) return { action: "save", title: trimmed.slice(4).trim() };
@@ -96,6 +96,9 @@ export function getBtwCompletions({
 				{ value: "fresh", label: "fresh", description: "Start without main conversation or project context" },
 				{ value: "save", label: "save", description: "Persist the current side conversation (optional title)" },
 				{ value: "history", label: "history", description: "Browse saved side conversations for this project" },
+				{ value: "compact", label: "compact", description: "Condense side context, keeping the transcript" },
+				{ value: "inject", label: "inject", description: "Share completed exchanges with the next main turn" },
+				{ value: "summarize", label: "summarize", description: "Share a summary with the next main turn" },
 				{ value: "copy", label: "copy", description: "Copy the latest reply or 'copy all' for the conversation" },
 				{ value: "clear", label: "clear", description: "Clear current side chat (or 'clear all' for project)" },
 				{ value: "size", label: "size", description: "Show or change overlay size" },

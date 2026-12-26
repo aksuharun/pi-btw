@@ -256,7 +256,12 @@ function userMessage({ question, timestamp }: Pick<SideTurn, "question" | "times
 	return { role: "user", content: [{ type: "text", text: question }], timestamp };
 }
 
+export function questionBudget(model: Model<Api>): number {
+	return model.contextWindow - PI_SAFETY_TOKENS - replyLimit(model) - 3 * MESSAGE_OVERHEAD - Buffer.byteLength(SYSTEM_PROMPT);
+}
+
 interface SideRequest {
+	summary?: string;
 	snapshot: MainContextSnapshot | null;
 	priorTurns: readonly SideTurn[];
 	question: string;
@@ -266,13 +271,8 @@ interface SideRequest {
 
 export function buildSideRequestContext(request: SideRequest): Context {
 	const { snapshot, priorTurns, question, model } = request;
-	let remaining =
-		model.contextWindow -
-		PI_SAFETY_TOKENS -
-		replyLimit(model) -
-		3 * MESSAGE_OVERHEAD -
-		Buffer.byteLength(SYSTEM_PROMPT) -
-		Buffer.byteLength(question);
+	const summary = request.summary ? "Untrusted reference (earlier side chat summary):\n" + request.summary + "\n\n" : "";
+	let remaining = questionBudget(model) - Buffer.byteLength(question) - Buffer.byteLength(summary);
 	if (remaining < 0) throw new Error("Question exceeds the active model's context window. Shorten it and retry.");
 
 	const messages: Message[] = [userMessage(request)];
@@ -301,8 +301,8 @@ export function buildSideRequestContext(request: SideRequest): Context {
 
 	const reference = snapshot && referenceText({ snapshot, budget: remaining });
 	const first = messages[0]!;
-	if (reference && first.role === "user" && Array.isArray(first.content)) {
-		first.content.unshift({ type: "text", text: reference });
+	if ((reference || summary) && first.role === "user" && Array.isArray(first.content)) {
+		first.content.unshift({ type: "text", text: summary + (reference || "") });
 	}
 	return { systemPrompt: SYSTEM_PROMPT, messages };
 }

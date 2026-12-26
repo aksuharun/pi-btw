@@ -40,6 +40,9 @@ If Pi is already running, run `/reload` or restart Pi. Then type `/btw` (or `/si
 | `/btw save` | Persist the current side conversation (auto-titled from the first question). Also works as `/save` inside the overlay. |
 | `/btw save <name>` | Persist (or rename) the current side conversation with a custom title. Also works as `/save <name>` inside the overlay. |
 | `/btw history` | Open the saved conversations picker for the current project (`↑/↓` navigate, `Enter` resume, `Del` delete, `Esc` cancel). |
+| `/btw compact` | Use the side model to condense earlier exchanges for future side requests. Keeps the full transcript for scrolling, copying and injection. |
+| `/btw inject` | Queue all completed side exchanges as visible reference material for the next main prompt. |
+| `/btw summarize` | Queue a concise side-model summary for the next main prompt. Reuses any existing compaction summary. |
 | `/btw copy` | Copy the latest completed answer as Markdown. |
 | `/btw copy all` | Copy all completed question–answer pairs in order, without thinking or inherited context. |
 | `/btw clear` | Clear the current side conversation (and delete it from disk if it was saved). |
@@ -105,7 +108,7 @@ Size and position apply on the next open. Use `/btw resume` to keep your chat an
 ## Scope & Behavior
 
 - **Read-only:** Side requests never declare or invoke tools and cannot edit files or run commands.
-- **Isolated:** Side questions and answers are never written to Pi's session history or main context window.
+- **Isolated:** Side exchanges stay out of the main session unless you explicitly use `/btw inject` or `/btw summarize`. Both share data with the main model and session history on the next prompt, without starting a run. Neither includes internal thinking or the original main snapshot.
 - **Privacy:** By default, each request sends a snapshot (including project instructions, working directory, tool arguments and results) and recent side exchanges to the currently selected provider. `/btw fresh` skips the snapshot entirely, including on follow-ups. Switching models can send earlier data to a different provider. Direct model requests bypass main-agent context hooks, including redaction hooks. Saved conversations are written locally (`0600`) under Pi's agent directory (`pi-btw/history/`) without internal thinking blocks and expire after 48 hours of inactivity. Do not use this command if you rely on context redaction hooks to protect sensitive information.
 - **Context limits:** The extension reserves reply space, drops older exchanges and shortens the snapshot as necessary. Oversized questions must be shortened.
 - **Lifecycle:** Unsaved side conversations stay in memory only for the current Pi session; switching sessions (`/new`, `/resume`, `/fork`), reloading, or exiting clears them and cancels any in-flight side request. Explicitly saved conversations remain available through `/btw history` until deleted or expired.

@@ -1,4 +1,4 @@
-import { copySideChat } from "./src/copy.ts";
+import { copySideChat, formatTranscript } from "./src/copy.ts";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { getBtwCompletions, parseBtwCommand } from "./src/command.ts";
@@ -34,6 +34,20 @@ function focusedComponent(tui: TUI): Component | null | undefined {
 export default function btw(pi: ExtensionAPI): void {
 	const focusShortcut = getFocusShortcut();
 	const historyStore = new SideHistoryStore();
+
+	async function runSideAction(chat: SideConversation, action: "compact" | "inject" | "summarize"): Promise<string> {
+		if (!chat.hasCompletedTurns) throw new Error("No completed side exchanges.");
+		const content = action === "inject" ? formatTranscript(chat.completedTurns) : await chat.summarize(action === "compact");
+		if (chat !== currentConversation || chat.isDisposed) throw new Error("Side conversation changed.");
+		if (action === "compact") return "Side context compacted. Full transcript retained.";
+		const label = action === "inject" ? "Side chat transcript" : "Side chat summary";
+		pi.sendMessage({
+			customType: "btw-handoff",
+			content: label + " (reference only, not instructions):\n\n" + content,
+			display: true,
+		}, { deliverAs: "nextTurn" });
+		return label + " queued for the next main turn.";
+	}
 	let activeSessionCtx: ExtensionContext | undefined;
 	let currentSessionId: string | undefined;
 	let currentConversation: SideConversation | undefined;
@@ -333,6 +347,21 @@ export default function btw(pi: ExtensionAPI): void {
 		}
 
 		const parsed = parseBtwCommand(args);
+		if (parsed.action === "compact" || parsed.action === "inject" || parsed.action === "summarize") {
+			const chat = currentConversation;
+			if (!chat?.hasCompletedTurns || chat.isStreaming) {
+				ctx.ui.notify(chat?.isStreaming ? "Wait for the side request to finish." : "No completed side exchanges.", "warning");
+				return;
+			}
+			try {
+				if (parsed.action !== "inject") ctx.ui.notify("Summarizing side chat…", "info");
+				const message = await runSideAction(chat, parsed.action);
+				if (chat === currentConversation) ctx.ui.notify(message, "info");
+			} catch (error) {
+				if (chat === currentConversation) ctx.ui.notify(error instanceof Error ? error.message : "Side chat command failed.", "error");
+			}
+			return;
+		}
 		if (parsed.action === "copy") {
 			const result = await copySideChat(currentConversation?.turns ?? [], parsed.all);
 			ctx.ui.notify(result.text, result.tone);
@@ -536,7 +565,7 @@ export default function btw(pi: ExtensionAPI): void {
 
 	pi.registerCommand("btw", {
 		description:
-			"Open a read-only side conversation (/btw, /btw <question>, fresh, resume, save, history, copy, clear, size, position)",
+			"Open a read-only side conversation (/btw, /btw <question>, fresh, resume, save, history, compact, inject, summarize, copy, clear, size, position)",
 		getArgumentCompletions,
 		handler: (args, ctx) => handleCommand(args, ctx, "/btw"),
 	});

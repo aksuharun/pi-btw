@@ -53,6 +53,7 @@ export interface SavedConversation {
 	updatedAt: number;
 	snapshot: MainContextSnapshot | null;
 	turns: SavedSideTurn[];
+	compaction?: { through: number; text: string };
 	pinnedModel?: ModelRef;
 	thinkingLevel?: ModelThinkingLevel;
 	modelLabel?: string;
@@ -210,6 +211,11 @@ function isValidSavedConversation(value: unknown): value is SavedConversation {
 		return false;
 	}
 	if (!isValidSnapshot(data.snapshot)) return false;
+	if (data.compaction !== undefined) {
+		const summary = data.compaction as SavedConversation["compaction"];
+		if (!summary || !Number.isSafeInteger(summary.through) || summary.through < 1 ||
+			typeof summary.text !== "string" || !summary.text.trim()) return false;
+	}
 	if (!Array.isArray(data.turns) || !data.turns.every(isValidTurn)) return false;
 	if (data.pinnedModel !== undefined) {
 		if (
@@ -321,6 +327,7 @@ export class SideHistoryStore {
 			createdAt: conv.createdAt,
 			updatedAt: conv.updatedAt,
 			snapshot: conv.snapshot,
+			...(conv.compaction ? { compaction: { through: conv.compaction.through, text: conv.compaction.text } } : {}),
 			turns: conv.turns.map((turn) => ({
 				id: turn.id,
 				question: turn.question,
