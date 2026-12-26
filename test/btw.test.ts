@@ -41,6 +41,7 @@ import {
 	type TUI,
 } from "@earendil-works/pi-tui";
 import { positions, parsePosition, parseSize, presets } from "../src/layout.ts";
+import { copySideChat } from "../src/copy.ts";
 import { getBtwCompletions, parseBtwCommand } from "../src/command.ts";
 import { buildSideRequestContext, snapshotMainContext, type MainContextSnapshot } from "../src/context.ts";
 import { SideConversation, type SideModelClient } from "../src/conversation.ts";
@@ -377,6 +378,30 @@ test("parseBtwCommand handles empty, resume, save, history, clear, and questions
 	});
 });
 
+test("copy commands preserve question prefixes and complete copy all", () => {
+	assert.deepEqual(parseBtwCommand("copy"), { action: "copy", all: false });
+	assert.deepEqual(parseBtwCommand("copy  all"), { action: "copy", all: true });
+	assert.deepEqual(parseBtwCommand("copy this"), { action: "new", question: "copy this" });
+	assert.equal(getBtwCompletions({ argumentPrefix: "copy a", hasPrevious: true })?.[0]?.value, "copy all");
+});
+
+test("copy exports only completed exchanges and reports clipboard failures", async () => {
+	const first = { id: 1, question: "One?", answer: "A", thinking: "private", status: "complete" as const, timestamp: 1 };
+	const turns = [
+		first,
+		{ ...first, id: 2, question: "Two?", answer: "**B**\nmore" },
+		{ ...first, id: 3, status: "streaming" as const, answer: "partial" },
+	];
+	const writes: string[] = [];
+	const write = async (text: string) => { writes.push(text); };
+	assert.equal((await copySideChat([], false, write)).tone, "warning");
+	assert.equal((await copySideChat(turns, false, write)).tone, "info");
+	assert.equal((await copySideChat(turns, true, write)).tone, "info");
+	assert.deepEqual(writes, ["**B**\nmore", "User: One?\n\nAssistant: A\n\n---\n\nUser: Two?\n\nAssistant: **B**\nmore"]);
+	const failed = await copySideChat(turns, false, async () => { throw new Error("unavailable"); });
+	assert.deepEqual(failed, { text: "unavailable", tone: "error" });
+});
+
 test("getBtwCompletions suggests subcommands and clear all", () => {
 	const withPrev = getBtwCompletions({ argumentPrefix: "re", hasPrevious: true });
 	assert.equal(withPrev?.length, 1);
@@ -386,7 +411,7 @@ test("getBtwCompletions suggests subcommands and clear all", () => {
 	const withoutPrev = getBtwCompletions({ argumentPrefix: "", hasPrevious: false });
 	assert.deepEqual(
 		withoutPrev?.map((c) => c.value),
-		["resume", "fresh", "save", "history", "clear", "size", "position"],
+		["resume", "fresh", "save", "history", "copy", "clear", "size", "position"],
 	);
 	assert.deepEqual(
 		getBtwCompletions({ argumentPrefix: "clear ", hasPrevious: false })?.map((c) => c.value),

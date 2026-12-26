@@ -1,3 +1,4 @@
+import { copySideChat } from "./src/copy.ts";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { getBtwCompletions, parseBtwCommand } from "./src/command.ts";
@@ -332,6 +333,11 @@ export default function btw(pi: ExtensionAPI): void {
 		}
 
 		const parsed = parseBtwCommand(args);
+		if (parsed.action === "copy") {
+			const result = await copySideChat(currentConversation?.turns ?? [], parsed.all);
+			ctx.ui.notify(result.text, result.tone);
+			return;
+		}
 		if (parsed.action === "size" || parsed.action === "position") {
 			try {
 				ctx.ui.notify("Side chat: " + configureLayout(parsed.action, parsed.value, command), "info");
@@ -530,7 +536,7 @@ export default function btw(pi: ExtensionAPI): void {
 
 	pi.registerCommand("btw", {
 		description:
-			"Open a read-only side conversation (/btw, /btw <question>, fresh, resume, save, history, clear, size, position)",
+			"Open a read-only side conversation (/btw, /btw <question>, fresh, resume, save, history, copy, clear, size, position)",
 		getArgumentCompletions,
 		handler: (args, ctx) => handleCommand(args, ctx, "/btw"),
 	});

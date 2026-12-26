@@ -8,6 +8,7 @@ export type ParsedBtwCommand =
 	| { action: "resume" }
 	| { action: "save"; title?: string }
 	| { action: "history" }
+	| { action: "copy"; all: boolean }
 	| { action: "clear"; scope: "current" | "all" };
 
 /**
@@ -35,6 +36,8 @@ export function parseBtwCommand(args: string): ParsedBtwCommand {
 	if (trimmed === "save") return { action: "save" };
 	if (/^save\s/.test(trimmed)) return { action: "save", title: trimmed.slice(4).trim() };
 	if (trimmed === "history") return { action: "history" };
+	if (trimmed === "copy") return { action: "copy", all: false };
+	if (/^copy\s+all$/.test(trimmed)) return { action: "copy", all: true };
 	if (trimmed === "clear") return { action: "clear", scope: "current" };
 	if (/^clear\s+all$/.test(trimmed)) return { action: "clear", scope: "all" };
 	if (/^size(?:\s|$)/.test(trimmed)) return { action: "size", value: trimmed.slice(4).trim() };
@@ -64,11 +67,12 @@ export function getBtwCompletions({
 		if ("reset".startsWith(query)) matches.push({ label: "reset", value: command + " reset" });
 		return matches.length ? matches : null;
 	}
-	if (/^clear\s/.test(prefix)) {
+	if (/^(clear|copy)\s/.test(prefix)) {
+		const copy = prefix.startsWith("copy");
 		const item: AutocompleteItem = {
-			value: "clear all",
+			value: copy ? "copy all" : "clear all",
 			label: "all",
-			description: "Delete all saved side conversations for this project",
+			description: copy ? "Copy all completed side exchanges" : "Delete all saved side conversations for this project",
 		};
 		return item.value.startsWith(prefix) ? [item] : null;
 	}
@@ -92,6 +96,7 @@ export function getBtwCompletions({
 				{ value: "fresh", label: "fresh", description: "Start without main conversation or project context" },
 				{ value: "save", label: "save", description: "Persist the current side conversation (optional title)" },
 				{ value: "history", label: "history", description: "Browse saved side conversations for this project" },
+				{ value: "copy", label: "copy", description: "Copy the latest reply or 'copy all' for the conversation" },
 				{ value: "clear", label: "clear", description: "Clear current side chat (or 'clear all' for project)" },
 				{ value: "size", label: "size", description: "Show or change overlay size" },
 				{ value: "position", label: "position", description: "Show or change overlay position (pos)" },
