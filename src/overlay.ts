@@ -23,6 +23,7 @@ import {
 	stripTerminalSequences,
 } from "@earendil-works/pi-tui";
 import type { SideConversation } from "./conversation.ts";
+import { copySideChat } from "./copy.ts";
 import type { SideTurn } from "./context.ts";
 import {
 	formatRelativeTime,
@@ -259,6 +260,8 @@ export interface BtwOverlayOptions {
 	getModelLabel: () => string | undefined;
 	done: () => void;
 	onDispose?: () => void;
+	onNavigate?: (destination: "new" | "history", notify: (message: string) => void) => void;
+	onAction?: (action: "compact" | "inject" | "summarize") => Promise<string>;
 	onSave?: (customTitle?: string) => OverlaySaveResult;
 	now?: () => number;
 }
@@ -470,6 +473,18 @@ function buildDividerLine({
  * - `Ctrl+C` cancels an active stream (or clears input / closes when idle)
  * - Keyboard and mouse-wheel scrolling
  */
+const inlineCommands = [
+	["/model", "Select side model"],
+	["/new", "Start a new ephemeral chat"],
+	["/history", "Browse saved project chats"],
+	["/save", "Save side chat"],
+	["/compact", "Condense side context"],
+	["/copy", "Copy latest reply"],
+	["/copy all", "Copy all exchanges"],
+	["/inject", "Share transcript with next main turn"],
+	["/summarize", "Share summary with next main turn"],
+] as const;
+
 export class BtwOverlay implements Component, Focusable {
 	readonly capturesViewportInput = true;
 
@@ -482,6 +497,9 @@ export class BtwOverlay implements Component, Focusable {
 	private readonly getModelLabel: () => string | undefined;
 	private readonly done: () => void;
 	private readonly onDispose: (() => void) | undefined;
+	private readonly onAction: BtwOverlayOptions["onAction"];
+	private suggestionIndex = 0;
+	private suggestionsHidden = false;
 	private readonly onSave: ((customTitle?: string) => OverlaySaveResult) | undefined;
 	private readonly now: () => number;
 	private readonly focusShortcut: FocusShortcut;
@@ -518,6 +536,7 @@ export class BtwOverlay implements Component, Focusable {
 		this.getModelLabel = options.getModelLabel;
 		this.done = options.done;
 		this.onDispose = options.onDispose;
+		this.onAction = options.onAction;
 		this.onSave = options.onSave;
 		this.now = options.now ?? (() => Date.now());
 
@@ -529,6 +548,8 @@ export class BtwOverlay implements Component, Focusable {
 		this.editor.disableSubmit = this.conversation.isStreaming;
 
 		this.editor.onChange = () => {
+			this.suggestionIndex = 0;
+			this.suggestionsHidden = false;
 			this.conversation.draft = this.editor.getExpandedText();
 		};
 
@@ -538,6 +559,22 @@ export class BtwOverlay implements Component, Focusable {
 				return;
 			}
 			this.conversation.draft = "";
+			if (trimmed === "/new" || trimmed === "/history") {
+				options.onNavigate?.(trimmed === "/new" ? "new" : "history", (text) => {
+					if (this.disposed) return;
+					this.footerNotice = { text, tone: "info" };
+					this.tui.requestRender();
+				});
+				return;
+			}
+			if (trimmed === "/compact" || trimmed === "/inject" || trimmed === "/summarize") {
+				void this.handleAction(trimmed === "/compact" ? "compact" : trimmed === "/inject" ? "inject" : "summarize");
+				return;
+			}
+			if (/^\/copy(?:\s+all)?$/.test(trimmed)) {
+				void this.handleCopy(trimmed !== "/copy");
+				return;
+			}
 			if (trimmed === "/model") {
 				this.picker = new ModelPicker(this.conversation);
 				this.picker.input.focused = this.focused;
@@ -638,6 +675,25 @@ export class BtwOverlay implements Component, Focusable {
 		this.tui.requestRender();
 	}
 
+	private async handleAction(action: "compact" | "inject" | "summarize"): Promise<void> {
+		this.footerNotice = { text: action === "compact" ? "Compacting side chat…" : "Preparing handoff…", tone: "info" };
+		try {
+			if (!this.onAction) throw new Error("Side command unavailable.");
+			const text = await this.onAction(action);
+			this.footerNotice = { text, tone: "info" };
+		} catch (error) {
+			this.footerNotice = { text: error instanceof Error ? error.message : "Side command failed.", tone: "warning" };
+		}
+		if (!this.disposed) this.tui.requestRender();
+	}
+
+	private async handleCopy(all: boolean): Promise<void> {
+		const result = await copySideChat(this.conversation.turns, all);
+		if (this.disposed) return;
+		this.footerNotice = { text: result.text, tone: result.tone === "info" ? "info" : "warning" };
+		this.tui.requestRender();
+	}
+
 	private footerNotice?: { text: string; tone: "info" | "warning" };
 
 	private applySaveResult(result: OverlaySaveResult): void {
@@ -696,6 +752,29 @@ export class BtwOverlay implements Component, Focusable {
 		this.done();
 	}
 
+	private suggestions() {
+		const prefix = this.editor.getText();
+		if (!this.focused || this.suggestionsHidden || !prefix.startsWith("/")) return [];
+		return inlineCommands.filter(([command]) => command.startsWith(prefix));
+	}
+
+	private handleSuggestion(data: string): boolean {
+		const items = this.suggestions();
+		if (!items.length) return false;
+		if (matchesKey(data, "escape")) this.suggestionsHidden = true;
+		else if (matchesKey(data, "up") || matchesKey(data, "down")) {
+			const delta = matchesKey(data, "up") ? -1 : 1;
+			this.suggestionIndex = (this.suggestionIndex + delta + items.length) % items.length;
+		} else {
+			const [command] = items[this.suggestionIndex]!;
+			if (!matchesKey(data, "tab") && !(matchesKey(data, "enter") && command !== this.editor.getText())) return false;
+			this.editor.setText(command);
+			this.suggestionsHidden = true;
+		}
+		this.tui.requestRender();
+		return true;
+	}
+
 	handleInput(data: string): void {
 		if (this.replacePicker) {
 			if (this.replacePicker.handleInput(data)) this.replacePicker = undefined;
@@ -707,6 +786,7 @@ export class BtwOverlay implements Component, Focusable {
 			this.tui.requestRender();
 			return;
 		}
+		if (this.handleSuggestion(data)) return;
 		if (matchesKey(data, "escape")) {
 			this.dismiss();
 			return;
@@ -997,6 +1077,15 @@ export class BtwOverlay implements Component, Focusable {
 			editorBodyLines = editorBodyLines.slice(start, start + maxEditorBodyRows);
 		}
 
+		const items = this.suggestions();
+		const count = Math.min(items.length, maxEditorBodyRows - editorBodyLines.length);
+		const offset = Math.max(0, this.suggestionIndex - count + 1);
+		for (let i = offset; i < offset + count; i++) {
+			const [command, description] = items[i]!;
+			const selected = i === this.suggestionIndex;
+			const label = (selected ? "› " : "  ") + command.padEnd(13) + description;
+			editorBodyLines.push(this.theme.fg(selected ? "accent" : "muted", truncateToWidth(label, innerWidth, "…")));
+		}
 		return { editorBodyLines, editorTopBorder, editorBottomBorder, showFooter, fixedChrome };
 	}
 

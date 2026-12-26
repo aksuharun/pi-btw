@@ -1494,12 +1494,25 @@ test("compact preserves the transcript and handoffs wait for the next main promp
 	await session.prompt("/btw fresh Original question");
 	const screen = () => getActiveOverlay()?.component.render(76).map(stripTerminalSequences).join("\n") ?? "";
 	await waitFor(() => screen().includes("Original answer"));
+	for (const key of "/compact\r") getActiveOverlay()!.component.handleInput?.(key);
+	await waitFor(() => screen().includes("Side context compacted"));
+	assert.doesNotMatch(screen(), /\/compact/);
 	await session.prompt("/side compact");
 	assert.match(notifications.at(-1)!.message, /compacted/);
 	assert.match(screen(), /Original question/);
 	assert.match(calls[1]!.userTexts[0]!, /Original answer/);
-	await session.prompt("/btw inject");
-	await session.prompt("/side summarize");
+	const overlay = getActiveOverlay()!.component;
+	(overlay as Component & { focused: boolean }).focused = true;
+	const type = (keys: string) => { for (const key of keys) overlay.handleInput?.(key); };
+	type("/history\r");
+	await waitFor(() => screen().includes("No saved chats here. Use /save"));
+	assert.equal(getActiveOverlay()!.component, overlay);
+	type("/in");
+	await waitFor(() => screen().includes("/inject"));
+	type("\t\r");
+	await waitFor(() => screen().includes("Side chat transcript queued"));
+	type("/summarize\r");
+	await waitFor(() => screen().includes("Side chat summary queued"));
 	assert.equal(calls.length, 2);
 	for (const key of "Follow up\r") getActiveOverlay()!.component.handleInput?.(key);
 	await waitFor(() => calls.length === 3);
@@ -2915,6 +2928,19 @@ test("end-to-end: ephemeral default, /btw save, auto-persist without thinking, c
 	assert.equal(s2.calls[0]?.model.id, "small");
 	assert.match(s2.calls[0]!.reference, /Main session uses Drizzle ORM\./);
 	assert.deepEqual(s2.calls[0]!.userTexts, ["Why Drizzle?", "What about migrations?", "Follow-up after restart"]);
+	assert.equal(store.load(project.hash, savedId)?.turns.length, 3);
+	const inline = (command: string) => {
+		for (const ch of command + "\r") s2.getActiveOverlay()!.component.handleInput?.(ch);
+	};
+	const view = () => s2.getActiveOverlay()?.component.render(76).map(stripTerminalSequences).join("\n") ?? "";
+	inline("/history");
+	await waitFor(() => view().includes("Fresh algo"));
+	s2.getActiveOverlay()!.component.handleInput?.("\x1b");
+	await waitFor(() => view().includes("Persistent answer #4"));
+	inline("/new");
+	await waitFor(() => view().includes("Ephemeral"));
+	assert.doesNotMatch(view(), /Persistent answer/);
+	assert.equal(s2.calls.length, 1);
 	assert.equal(store.load(project.hash, savedId)?.turns.length, 3);
 	s2.sendTerminalInput("\x1b");
 

@@ -273,6 +273,11 @@ export default function btw(pi: ExtensionAPI): void {
 						getModelLabel: () => (activeSessionCtx ?? ctx).model?.id,
 						done: finish,
 						onDispose: () => detachOverlay(current),
+						onNavigate: (destination, notify) => {
+							void handleCommand(destination === "new" ? "" : "history", ctx, "/btw", { conversation, notify })
+								.catch((error) => ctx.ui.notify(error instanceof Error ? error.message : "Side navigation failed.", "error"));
+						},
+						onAction: (action) => runSideAction(conversation, action),
 						onSave: (customTitle) => attemptSave({ conversation, project, customTitle }),
 					});
 				},
@@ -336,7 +341,7 @@ export default function btw(pi: ExtensionAPI): void {
 	const getArgumentCompletions = (prefix: string) =>
 		getBtwCompletions({ argumentPrefix: prefix, hasPrevious: !!currentConversation });
 
-	async function handleCommand(args: string, ctx: ExtensionCommandContext, command: "/btw" | "/side"): Promise<void> {
+	async function handleCommand(args: string, ctx: ExtensionCommandContext, command: "/btw" | "/side", fromOverlay?: { conversation: SideConversation; notify: (text: string) => void }): Promise<void> {
 		if (shutDown) return;
 		activeSessionCtx = ctx;
 		currentSessionId = ctx.sessionManager.getSessionId();
@@ -458,6 +463,10 @@ export default function btw(pi: ExtensionAPI): void {
 		if (parsed.action === "history") {
 			const items = historyStore.listProject(project.hash);
 			if (items.length === 0) {
+				if (fromOverlay) {
+					fromOverlay.notify("No saved chats here. Use /save to keep this chat.");
+					return;
+				}
 				ctx.ui.notify(
 					`No saved side conversations for this project. Use ${command} save to keep one.`,
 					"info",
@@ -498,7 +507,13 @@ export default function btw(pi: ExtensionAPI): void {
 			closeHistoryPicker = undefined;
 			if (shutDown) return;
 
+			const returnToChat = async () => {
+				if (fromOverlay && fromOverlay.conversation === currentConversation && !activeOverlay && !currentConversation.isDisposed) {
+					await mountOverlay({ ctx, conversation: fromOverlay.conversation, project, layout });
+				}
+			};
 			if (!result || result.action !== "resume") {
+				await returnToChat();
 				if (result?.deletedCount) {
 					ctx.ui.notify(
 						`Deleted ${result.deletedCount} saved side ${result.deletedCount === 1 ? "conversation" : "conversations"}.`,
@@ -510,6 +525,7 @@ export default function btw(pi: ExtensionAPI): void {
 
 			const saved = historyStore.load(result.item.projectHash, result.item.id);
 			if (!saved) {
+				await returnToChat();
 				ctx.ui.notify("That saved side conversation has expired or was removed.", "warning");
 				return;
 			}

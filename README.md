@@ -12,6 +12,8 @@ Ask read-only, context-aware side questions in [Pi](https://pi.dev/) without int
 - Runs independently while the main agent is streaming or executing tools.
 - Defaults to Pi's active model and uses Pi's authentication without declaring or executing tools.
 - **Ctrl+P** cycles through available scoped models in session order (all available models if unscoped). **Shift+Tab** cycles the current model's supported reasoning levels. Both follow Pi's configured shortcuts and affect only the side chat's next request, leaving the draft and any active reply intact.
+- Inside the overlay, `/history` opens saved project chats (Esc returns to the current chat). `/new` replaces the current chat with an ephemeral one using the current main context. Save first to keep an unsaved chat.
+- Type `/` inside the focused side chat to see commands. Use ↑/↓ to navigate, Tab to complete, Enter to run a completed command, or Esc to dismiss suggestions. Inline `/inject` and `/summarize` queue the transcript or summary for the next main turn.
 - Inside the side chat, enter `/model` to search available models, or `/save [name]` to persist the conversation. Use ↑/↓ and Enter to select, or Esc to cancel. Selecting **Use main agent's model** follows Pi's active model again.
 - `/btw resume` keeps the selection. A new `/btw` or `/btw fresh` follows the main model again.
 - Ephemeral by default — unsaved conversations stay in memory only for the current Pi session. Opt in per conversation with `/btw save` (or `/save` inside the overlay) to keep up to **3 saved conversations per project** and **10 globally** for **48 hours** of inactivity across sessions and restarts.
@@ -40,11 +42,11 @@ If Pi is already running, run `/reload` or restart Pi. Then type `/btw` (or `/si
 | `/btw save` | Persist the current side conversation (auto-titled from the first question). Also works as `/save` inside the overlay. |
 | `/btw save <name>` | Persist (or rename) the current side conversation with a custom title. Also works as `/save <name>` inside the overlay. |
 | `/btw history` | Open the saved conversations picker for the current project (`↑/↓` navigate, `Enter` resume, `Del` delete, `Esc` cancel). |
-| `/btw compact` | Use the side model to condense earlier exchanges for future side requests. Keeps the full transcript for scrolling, copying and injection. |
+| `/btw compact` | Use the side model to condense earlier exchanges for future side requests. Keeps the full transcript for scrolling, copying and injection. Inside the overlay, use `/compact`. |
 | `/btw inject` | Queue all completed side exchanges as visible reference material for the next main prompt. |
 | `/btw summarize` | Queue a concise side-model summary for the next main prompt. Reuses any existing compaction summary. |
-| `/btw copy` | Copy the latest completed answer as Markdown. |
-| `/btw copy all` | Copy all completed question–answer pairs in order, without thinking or inherited context. |
+| `/btw copy` | Copy the latest completed answer as Markdown. Inside the overlay, use `/copy`. |
+| `/btw copy all` | Copy all completed question–answer pairs in order, without thinking or inherited context. Inside the overlay, use `/copy all`. |
 | `/btw clear` | Clear the current side conversation (and delete it from disk if it was saved). |
 | `/btw clear all` | Delete all saved side conversations for the current project and clear the active side chat. |
 
